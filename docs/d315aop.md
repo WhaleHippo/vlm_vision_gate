@@ -138,16 +138,11 @@ dpkg-query -W nvidia-l4t-core
 
 ## Dockerfile 한 개로 구성하는 빌드안
 
-1. [빌드 단계](run.md#이미지)에서 Rust의 `aarch64-unknown-linux-musl` 타깃과 rust-lld로 CPU 구현을 정적 링크한다. 대상 BSP의 동적 라이브러리가 필요한 장치 전용 구현을 추가할 때는 해당 sysroot와 링커를 다시 확인한다.
-2. **실행 단계**에는 호스트와 호환되는 ARM64 기반 이미지에 release 바이너리, 필요한 실행 라이브러리, 버전과 체크섬을 고정한 [MediaMTX Linux ARM64 바이너리](https://mediamtx.org/docs/kickoff/install)를 넣는다. 컴파일러와 빌드용 sysroot는 제외한다.
+1. [빌드 단계](image-build.md)에서 Rust의 `aarch64-unknown-linux-musl` 타깃과 rust-lld로 CPU 구현을 정적 링크한다. 대상 BSP의 동적 라이브러리가 필요한 장치 전용 구현을 추가할 때는 해당 sysroot와 링커를 다시 확인한다.
+2. **실행 단계**에서는 `scratch` 이미지에 정적 링크한 release 바이너리 9개, 버전과 체크섬을 고정한 [MediaMTX Linux ARM64 바이너리](https://mediamtx.org/docs/kickoff/install), 라이선스 고지문과 실행에 필요한 디렉터리를 넣는다.
 3. **컨테이너 시작 시** [주 프로세스의 자식 관리 책임](https://docs.docker.com/engine/containers/multi-service_container/)을 `gate-supervisor`가 맡는다. 실행 설정과 가중치는 읽기 전용으로 연결하고 기존 VLM에는 클라이언트로만 접속한다.
 
-[워크스페이스 루트](../Cargo.toml)에서 첫 줄로 호스트 테스트를 실행한다. 두 번째 줄은 대상 BSP에 맞는 크로스 빌드 환경을 준비한 뒤 사용한다.
-
-```sh
-cargo test --workspace --release --locked
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --workspace --bins --release --target aarch64-unknown-linux-musl --locked
-```
+개발 PC에서 [호스트 시험](run.md#호스트-통합-시험)을 진행한다. 바이너리를 직접 빌드해 패키징할 때는 [사전 컴파일 절차](image-build.md#사전-컴파일한-바이너리로-빌드)를 따른다.
 
 ## 의존성과 라이선스
 

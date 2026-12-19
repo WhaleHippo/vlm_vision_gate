@@ -4,22 +4,17 @@
 
 ## 이미지
 
-저장소 루트에서 [단일 Dockerfile](../Dockerfile)을 사용한다. 빌드 머신은 Linux AMD64 또는 ARM64다.
+개발 PC에서 저장소 루트의 [Dockerfile](../Dockerfile)로 Jetson용 이미지를 만드는 기본 명령이다. Rust 바이너리를 미리 컴파일해 직접 패키징하거나 완성한 이미지를 장치로 옮길 때는 [이미지 빌드와 크로스 컴파일](image-build.md)을 따른다.
 
 ```sh
 docker buildx build --platform linux/arm64 --load -t vision-gate:arm64 .
 ```
 
-Rust 1.95.0 빌드 단계에서 대상의 musl 표준 라이브러리와 rust-lld로 크로스 컴파일한다. 최종 scratch 이미지에는 정적으로 링크한 release 바이너리 9개, SHA-256을 고정한 [MediaMTX v1.22.1](https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1)과 라이선스 고지문을 둔다. 호스트에서 컨테이너 자체를 시험하려면 위 명령에 `--platform linux/amd64`와 `-t vision-gate:amd64`를 사용한다. ARM64 이미지는 실기기에서 실행하기 전에 사용자가 BSP와 카메라 장치 권한을 확인한다.
-
-Linux의 /proc, memfd와 Unix SOCK_SEQPACKET이 필요하다. 저장 경로는 openat2와 renameat2를 지원하는 커널과 파일 시스템을 사용한다.
+실행 환경에는 Linux의 /proc, memfd와 Unix SOCK_SEQPACKET이 필요하다. 저장 경로는 openat2와 renameat2를 지원하는 커널과 파일 시스템을 사용한다. 아래 명령은 [호스트 통합 시험](#호스트-통합-시험)에 사용하는 개발 PC용 바이너리를 빌드하고 시험한다.
 
 ```sh
 cargo build --workspace --bins --release --locked
 cargo test --workspace --release --locked
-rustup target add aarch64-unknown-linux-musl
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-  cargo build --workspace --bins --release --locked --target aarch64-unknown-linux-musl
 ```
 
 ## 설정과 마운트

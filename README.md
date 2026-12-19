@@ -2,7 +2,7 @@
 
 [카메라, 로컬 동영상 파일, RTSP 등 네트워크 영상 스트림](docs/streaming.md#서로-다른-입력을-받는-방법)에서 프레임을 받아 이미 실행 중인 로컬 시각 언어 모델(VLM)의 [OpenAI 호환 API](docs/audit.md#로컬-vlm의-openai-호환-api)로 판정을 요청하는 프로젝트다. 검사 기준은 외부에서 주입한 YAML의 `audit` 프롬프트로 정한다. VLM 설치와 기동은 프로젝트 범위에서 제외한다.
 
-[9개 Rust 바이너리](modules/README.md)와 MediaMTX를 [Dockerfile](Dockerfile) 하나로 빌드한다. [빌드, 실행 설정, 호스트 통합 시험](docs/run.md)에서 지원하는 입력과 마운트, SSH 설정을 확인할 수 있다.
+[이미지 빌드와 크로스 컴파일](docs/image-build.md)에서 개발 PC로 Jetson용 이미지를 만드는 방법을 안내한다. [기본 Dockerfile](Dockerfile)을 사용하거나 [Rust 바이너리 9개](modules/README.md)를 미리 컴파일해 MediaMTX와 함께 패키징할 수 있다. 입력, 마운트, SSH 설정과 호스트 통합 시험은 [실행 안내](docs/run.md)를 따른다.
 
 [내려받은 동영상으로 판정 기능을 확인한다](docs/d315aop.md#동영상으로-판정-기능-확인). 개발 호스트에서 기존 로컬 VLM의 판정과 저장 결과를 원본 장면과 대조한다. 보드나 카메라가 필요 없으며 하드웨어 성능 시험은 제외한다.
 
