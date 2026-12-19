@@ -71,7 +71,7 @@ flowchart TB
     M -->|"RTSP over TCP"| H["호스트 sshd"]
     H -->|"SSH 터널"| R["외부 시청자"]
     P["audit.yaml"] --> A
-    V <-->|"로컬 호출"| L["기존 로컬 VLM"]
+    V <--> L["기존 로컬 VLM<br/>OpenAI 호환 API"]
     D -->|"JSON · WebP 저장"| B["호스트 SSD/HDD"]
     D -->|"내부망 TCP 직접 전송"| E["내부망 수신 프로그램"]
 ```

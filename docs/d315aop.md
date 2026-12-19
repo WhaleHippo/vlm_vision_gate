@@ -27,7 +27,7 @@ dpkg-query -W nvidia-l4t-core
 | --- | --- |
 | D315AOP 호스트 | 지정 BSP와 장치 드라이버, 컨테이너 실행 환경, SSH 서버와 [터널 등록 명령](streaming.md#ssh-터널-종료-감지안), 이미 실행 중인 로컬 VLM 제공 |
 | 단일 컨테이너 | 송출 제어용 `gate-control`을 포함한 [Rust 바이너리 9종](../modules/README.md), CPU 전용 YuNet 실행 환경, MediaMTX |
-| 실행 시 주입 | 입력 설정, 판정 소스 ID 한 개, audit YAML, 판정 큐 용량, 보관 기간, YuNet 가중치, MediaMTX 설정, VLM 접속 정보와 필요한 인증 정보 |
+| 실행 시 주입 | 입력 설정, 판정 소스 ID 한 개, audit YAML, 판정 큐 용량, 보관 기간, YuNet 가중치, MediaMTX 설정, [로컬 VLM의 OpenAI 호환 API](audit.md#로컬-vlm의-openai-호환-api) 주소, 모델 ID와 필요한 인증 정보 |
 | 호스트 SSD/HDD | [판정 결과와 입력 해상도 사진](storage.md)을 담을 전용 디렉터리를 컨테이너에 읽기·쓰기 마운트 |
 | 외부 클라이언트 | [스트리밍용 SSH 세션](streaming.md)에서 제어·재생 포트를 포워딩하고 시청 전용 세션에서는 재생 포트만 포워딩한다. 판정 결과는 내부망에서 장치의 결과 포트에 직접 접속해 받는다. |
 
@@ -118,7 +118,7 @@ cargo build --workspace --bins --release --target aarch64-unknown-linux-gnu
 
 ### 개발 호스트 단위 시험
 
-release 테스트와 로그로 YAML 검증, 입력 선택, 표본 비교, 지연·오류 응답 처리와 버퍼 반납을 확인한다. VLM 호출부의 단위 시험에는 요청·응답 예시를 사용한다. 보관 기간 시험은 전용 임시 디렉터리와 제어 가능한 시계를 사용한다.
+release 테스트와 로그로 YAML 검증, 입력 선택, 표본 비교, 지연·오류 응답 처리와 버퍼 반납을 확인한다. VLM 호출부의 단위 시험에는 OpenAI 호환 API의 요청·응답 예시를 사용한다. 정상 응답에서 판정 내용을 꺼내는지, HTTP 오류나 빈 응답이 오면 재시도 없이 다음 요청을 처리하는지 확인한다. 보관 기간 시험은 전용 임시 디렉터리와 제어 가능한 시계를 사용한다.
 
 합성 표본으로 [판정 큐 등록 전 선별](preprocessing.md#판정-큐-등록-전-선별) 동작을 검증한다.
 

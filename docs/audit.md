@@ -70,12 +70,27 @@ audit:
 1. 컨테이너 시작 시 호스트의 `audit.yaml`을 읽기 전용으로 마운트한다. 예시 경로는 `/etc/vision-gate/audit.yaml`이다. [판정 소스 ID](d315aop.md#판정-소스-지정)와 VLM 접속 정보는 프롬프트 밖에서 관리한다.
 2. `gate-audit`는 지원하는 문서 버전, 필수 필드, 자료형, 비어 있지 않은 프롬프트를 확인한다. 중복 키, 알 수 없는 필드, 유효하지 않은 YAML은 거부한다. 설정이 잘못되면 검사를 시작하지 않고 오류 위치를 기록한다. 송출 요청은 독립적으로 처리한다.
 3. `gate-audit`는 큐에 넣을 때 `audit.id`와 `audit.revision`을 프롬프트와 함께 보관한다. `version`은 YAML 구조의 버전이고 `revision`은 검사 기준의 개정 번호다.
-4. `gate-vlm-client`가 기존 VLM이 요구하는 형식으로 이미지와 텍스트를 전달한다. 구체적인 API, 이미지 인코딩, 인증 방식, 응답 기한은 [Q04](decisions.md)에 남겼다. 연결 실패 시 다른 서버로 이미지와 프롬프트를 보내지 않는다.
+4. `gate-vlm-client`가 [로컬 VLM의 OpenAI 호환 API](#로컬-vlm의-openai-호환-api)로 이미지 한 장과 `audit.prompt`를 보내고 응답에서 판정 내용을 꺼낸다.
 5. `gate-audit`가 응답을 원래 요청과 대조하고 검증한다. 모델이 입력 ID나 프롬프트 개정 번호를 임의로 지정할 수 없도록 식별 정보는 요청에서 가져온다.
+
+## 로컬 VLM의 OpenAI 호환 API
+
+[D52](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 설정한 로컬 VLM의 OpenAI 호환 API만 호출한다. 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답을 돌려줄 때는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
+
+아래는 [OpenAI Chat Completions 규격](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)을 적용한 **설계 예시**다. 로컬 서버의 엔드포인트, 주소, 모델 ID, 이미지 인코딩, 인증 방식과 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
+
+| 항목 | 요청과 응답 처리 예시 |
+| --- | --- |
+| 호출 | 설정한 로컬 서버에 `POST /v1/chat/completions`를 보낸다. `model`에는 서버에서 제공하는 모델 ID를 지정하고 `stream`은 `false`로 둔다. |
+| 텍스트 | `messages[0].role`은 `user`다. `messages[0].content` 배열의 첫 항목은 `type: text`이며 큐에 등록한 `audit.prompt`를 `text`에 넣는다. |
+| 이미지 | 같은 배열의 두 번째 항목은 `type: image_url`이다. `image_url.url`에 블러 전 판정용 이미지 한 장을 [Base64 데이터 URL](https://developers.openai.com/api/docs/guides/images-vision)로 넣는다. |
+| 응답 | `gate-vlm-client`가 `choices[0].message.content`의 문자열을 요청 ID와 함께 돌려준다. `gate-audit`가 문자열을 JSON으로 파싱하고 [판정 내용](#결과-예시)을 검증한다. |
+
+HTTP 오류, 응답 기한 초과, 판정 내용 누락이나 형식 오류는 [호출 실패](#판정-큐와-순차-처리)로 처리한다. 클라이언트의 자동 재시도를 끄고 다음 요청으로 넘어간다.
 
 ## 결과 예시
 
-다음은 [통신 예시](ipc.md)의 `front` 카메라 42번 프레임에 대한 가상의 응답이다.
+다음은 [통신 예시](ipc.md)의 `front` 카메라 42번 프레임에 대해 API 응답에서 꺼낸 판정 내용의 예시다.
 
 ```json
 {"verdict":"pass","reason":"중앙 출입문이 문틀에 맞닿아 닫혀 있다."}

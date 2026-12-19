@@ -1,6 +1,6 @@
 # 프로세스 간 통신
 
-이 문서는 한 Linux 컨테이너 안의 **자체 Rust 바이너리 사이**에 적용할 제안이다. 외부 연결은 [송출 제어·MediaMTX 재생](streaming.md)과 [판정 결과·사진 TCP 수신](storage.md#tcp-판정-결과-수신)에서 각각 설명한다. 기존 로컬 VLM에는 [해당 서비스의 호출 규격](audit.md)을 사용한다.
+이 문서는 한 Linux 컨테이너 안의 **자체 Rust 바이너리 사이**에 적용할 제안이다. 외부 연결은 [송출 제어·MediaMTX 재생](streaming.md)과 [판정 결과·사진 TCP 수신](storage.md#tcp-판정-결과-수신)에서 각각 설명한다. `gate-vlm-client`가 호스트의 로컬 VLM을 호출할 때는 [OpenAI 호환 API](audit.md#로컬-vlm의-openai-호환-api)를 사용한다.
 
 ## 통신 방식
 
@@ -17,7 +17,7 @@
 | `gate-stream` → `gate-yunet` | 활성 채널별로 10 FPS 이하면 매 프레임, 초과하면 초당 10개 프레임의 FD와 기한 | 요청 프레임의 얼굴 좌표 목록 또는 오류 |
 | `gate-ingest` → `gate-filter` | 지정한 한 소스에서 0.5~1.0초마다 원본 한 장의 FD | 배정된 소스 ID와 현재 세션을 확인한 뒤 중계와 독립된 후보 큐로 수신 |
 | `gate-filter` → `gate-audit` | [선별한 프레임](preprocessing.md)의 원본과 VLM용 이미지(긴 변 최대 960px) | 두 이미지의 출처와 크기를 검증하고 [등록 성공 또는 거부](#판정-큐-등록-확인)를 프레임 식별자와 함께 반환 |
-| `gate-audit` → `gate-vlm-client` | 요청 ID, 블러 전 판정용 이미지 FD 한 개, 해당 YAML 프롬프트, 처리 기한 | 요청 ID와 모델 응답 또는 오류. 동일 요청을 재전송하지 않음 |
+| `gate-audit` → `gate-vlm-client` | 요청 ID, 블러 전 판정용 이미지 FD 한 개, 해당 YAML 프롬프트, 처리 기한 | 요청 ID와 API 응답에서 추출한 판정 내용 또는 오류. 동일 요청을 재전송하지 않음 |
 | `gate-audit` → `gate-storage` | 요청 ID, 유효한 판정 결과, 같은 프레임의 입력 해상도 원본 FD | 같은 요청의 저장 성공 또는 실패 |
 | `gate-storage` → `gate-yunet` | 저장 사진마다 원본 FD와 기한 | 해당 사진의 얼굴 좌표 목록 또는 오류 |
 
