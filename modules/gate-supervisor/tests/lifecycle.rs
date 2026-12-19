@@ -1,6 +1,6 @@
 // Re-exec this test binary in place of each sibling. The observer link lets
 // the test drive and inspect v1 packets without using another module's code.
-use gate_ipc::{Listener, Socket, response};
+use gate_ipc::{Listener, MAX_PROMPT_BYTES, Socket, response};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -12,6 +12,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -69,7 +70,14 @@ fn mock_child(observer: &str) {
         return;
     }
     if name != "gate-stream" {
-        sock.send_msg(&response(&config, None)).unwrap();
+        let mut ready = response(&config, None);
+        if name == "gate-audit" && config["cleanup_only"] != true {
+            let version = fs::read_to_string(Path::new(observer).with_file_name("mock-version"))
+                .map(|s| s.parse::<u64>().unwrap())
+                .unwrap_or(0);
+            ready["list_version"] = json!(version);
+        }
+        sock.send_msg(&ready).unwrap();
     }
     let write = sock.try_clone().unwrap();
     let read = peer.try_clone().unwrap();
@@ -128,6 +136,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn launch(root: PathBuf, audit: &str, fail_once: bool) -> Self {
+        // Concurrent forks can temporarily inherit another fixture's open
+        // executable for writing and cause ETXTBSY on its first exec.
+        static LAUNCH: Mutex<()> = Mutex::new(());
+        let _launch = LAUNCH.lock().unwrap();
         fs::create_dir(&root).unwrap();
         let observer = root.join("observe");
         let listener = Listener::bind(&observer).unwrap();
@@ -250,6 +262,31 @@ test "$1" = "$GATE_CONFIG_DIR/mediamtx.yml" && exec mock-media
             "control",
             &json!({"type":if open {"control_open"} else {"control_close"},"connection_id":id}),
         );
+    }
+
+    fn with_audit(test: &str) -> Self {
+        let root = env::temp_dir().join(format!("gate-supervisor-{test}-{}", std::process::id()));
+        let mut rig = Fixture::launch(root, "front", false);
+        for _ in 0..9 {
+            rig.accept();
+        }
+        assert_eq!(rig.recv("ingestfront", "subscribe")["route"], "audit");
+        rig
+    }
+
+    fn audit(&self, client: &str, num: u32, cmd: &Value) {
+        self.send(
+            "control",
+            &json!({"type":"command","connection_id":client,
+            "command_id":num.to_string(),"audit":cmd}),
+        );
+    }
+
+    fn forwarded(&self, cmd: &Value) -> Value {
+        let req = self.recv("audit", "audit_command");
+        assert_eq!(&req["audit"], cmd);
+        assert!(req.get("connection_id").is_none() && req.get("command_id").is_none());
+        req
     }
 
     fn command(&self, client: &str, num: u32, id: &str, op: &str) {
@@ -440,6 +477,8 @@ fn supervisor_lifecycle() {
     assert_eq!(rig.configs["ingestfront"]["audit"], false);
     rig.connection("a", true);
     rig.start("side", 12);
+    rig.audit("a", 13, &json!({"op":"audit_list"}));
+    assert_eq!(rig.result(13, false)["error"], "audit_disabled");
     rig.finish();
 
     let mut rig = Fixture::launch(root.clone(), "front", true);
@@ -479,4 +518,166 @@ sources:
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("duplicate"));
     fs::remove_dir_all(root).unwrap();
+}
+
+fn listed(req: &Value, version: u64) -> Value {
+    let mut msg = response(req, None);
+    msg["list_version"] = json!(version);
+    msg["audits"] = json!([{"audit_id":"A","revision":version}]);
+    msg
+}
+
+#[test]
+fn audit_serialization_disconnect_and_restart() {
+    if env::var_os("MOCK_OBSERVER").is_some() {
+        return;
+    }
+    let mut rig = Fixture::with_audit("restart");
+    for id in ["a", "b", "c"] {
+        rig.connection(id, true);
+    }
+    let add = json!({"op":"audit_add","audit_id":"A","prompt":"private"});
+    let list = json!({"op":"audit_list"});
+    let clear = json!({"op":"audit_queue_clear"});
+    rig.audit("b", 1, &add);
+    let first = rig.forwarded(&add);
+    rig.audit("c", 2, &clear);
+    rig.start("front", 3); // Publication need not wait for the audit result.
+    let mut wrong = listed(&first, 1);
+    wrong["management_id"] = json!("unrelated");
+    rig.send("audit", &wrong);
+    rig.quiet("audit");
+    rig.quiet("filter");
+    rig.quiet("control");
+    rig.connection("b", false);
+    rig.quiet("control");
+    rig.send("audit", &listed(&first, 1));
+    assert_eq!(rig.recv("filter", "audit_changed")["list_version"], 1);
+    let second = rig.forwarded(&clear);
+    assert_ne!(first["management_id"], second["management_id"]);
+    rig.send("audit", &listed(&first, 1));
+    let mut failed = response(&second, Some("spool_cleanup_failed"));
+    failed["cleared_frames"] = json!(2);
+    rig.send("audit", &failed);
+    let reply = rig.result(2, false);
+    assert_eq!(reply["connection_id"], "c");
+    assert_eq!(reply["cleared_frames"], 2);
+    assert!(reply.get("management_id").is_none());
+
+    rig.audit("a", 4, &add);
+    let rejected = rig.forwarded(&add);
+    rig.send("audit", &response(&rejected, Some("duplicate_audit_id")));
+    assert_eq!(rig.result(4, false)["error"], "duplicate_audit_id");
+    rig.quiet("filter");
+    rig.quiet("ingestfront");
+
+    // A restarted control child can generate exactly the same pair of IDs.
+    let update = json!({"op":"audit_update","audit_id":"A","revision":1,"prompt":"private"});
+    rig.audit("a", 5, &update);
+    let old = rig.forwarded(&update);
+    rig.crash("control");
+    rig.stopped("front");
+    assert_eq!(rig.accept(), "control");
+    rig.connection("a", true);
+    rig.audit("a", 5, &list);
+    rig.send("audit", &listed(&old, 2));
+    assert_eq!(rig.recv("filter", "audit_changed")["list_version"], 2);
+    let new = rig.forwarded(&list);
+    rig.quiet("control");
+    let mut reply = listed(&new, 2);
+    reply["prompt"] = json!("private");
+    rig.send("audit", &reply);
+    let result = rig.result(5, true);
+    assert_eq!(result["list_version"], 2);
+    assert!(result.get("prompt").is_none());
+    rig.quiet("filter");
+
+    // Crash after saving, before reporting. The new ready must repair the
+    // filter baseline without sending either request to the new process.
+    rig.connection("b", true);
+    let update = json!({"op":"audit_update","audit_id":"A","revision":2,"prompt":"private"});
+    rig.audit("a", 6, &update);
+    let lost = rig.forwarded(&update);
+    rig.audit("b", 7, &clear);
+    rig.quiet("audit");
+    fs::write(rig.root.join("mock-version"), "3").unwrap();
+    rig.crash("audit");
+    assert_eq!(rig.result(6, false)["error"], "audit_unavailable");
+    assert_eq!(rig.result(7, false)["error"], "audit_unavailable");
+    assert_eq!(rig.recv("ingestfront", "unsubscribe")["route"], "audit");
+    assert_eq!(rig.accept(), "audit");
+    assert_eq!(rig.recv("filter", "audit_changed")["list_version"], 3);
+    assert_eq!(rig.recv("ingestfront", "subscribe")["route"], "audit");
+    rig.quiet("audit");
+    rig.audit("a", 8, &list);
+    let next = rig.forwarded(&list);
+    rig.send("audit", &listed(&lost, 3));
+    rig.quiet("control");
+    rig.send("audit", &listed(&next, 3));
+    assert_eq!(rig.result(8, true)["list_version"], 3);
+    rig.quiet("filter");
+    rig.finish();
+}
+
+#[test]
+fn timed_out_waiters_leave_no_replay_or_late_reply() {
+    if env::var_os("MOCK_OBSERVER").is_some() {
+        return;
+    }
+    let rig = Fixture::with_audit("timeout");
+    rig.peers["control"]
+        .set_read_timeout(Some(WAIT * 2))
+        .unwrap();
+    rig.connection("a", true);
+    rig.connection("b", true);
+    let add = json!({"op":"audit_add","audit_id":"A","prompt":"private"});
+    rig.audit("a", 1, &add);
+    let first = rig.forwarded(&add);
+    rig.audit("b", 2, &json!({"op":"audit_queue_clear"}));
+    assert_eq!(rig.result(1, false)["error"], "audit_timeout");
+    assert_eq!(rig.result(2, false)["error"], "audit_timeout");
+    let list = json!({"op":"audit_list"});
+    rig.audit("a", 3, &list);
+    rig.quiet("audit");
+    rig.send("audit", &listed(&first, 1));
+    assert_eq!(rig.recv("filter", "audit_changed")["list_version"], 1);
+    let last = rig.forwarded(&list);
+    rig.send("audit", &listed(&last, 1));
+    assert_eq!(rig.result(3, true)["list_version"], 1);
+    rig.quiet("audit");
+    rig.finish();
+}
+
+#[test]
+fn audit_admission_counts_in_flight_bytes_and_reclaims_disconnected_requests() {
+    if env::var_os("MOCK_OBSERVER").is_some() {
+        return;
+    }
+    let rig = Fixture::with_audit("limits");
+    let list = json!({"op":"audit_list"});
+    for i in 1..=129 {
+        rig.connection(&i.to_string(), true);
+        rig.audit(&i.to_string(), i, &list);
+    }
+    let first = rig.forwarded(&list);
+    assert_eq!(rig.result(129, false)["error"], "busy");
+    for i in 2..129 {
+        rig.connection(&i.to_string(), false);
+    }
+    rig.command("129", 130, "side", "stop");
+    rig.result(130, true);
+    rig.send("audit", &listed(&first, 1));
+    rig.result(1, true);
+    rig.quiet("audit");
+
+    let large = json!({"op":"audit_add","audit_id":"A","prompt":"x".repeat(MAX_PROMPT_BYTES - 2)});
+    for i in 1..=64 {
+        let client = format!("large-{i}");
+        rig.connection(&client, true);
+        rig.audit(&client, i, &large);
+    }
+    rig.forwarded(&large);
+    assert_eq!(rig.result(64, false)["error"], "busy");
+    rig.quiet("audit");
+    rig.finish();
 }

@@ -1,4 +1,4 @@
-use gate_ipc::matches_response;
+use gate_ipc::{AuditCommand, matches_response};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -10,7 +10,7 @@ fn setting<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+struct StreamRequest {
     op: String,
     source_id: String,
     #[serde(default, deserialize_with = "setting")]
@@ -19,6 +19,13 @@ struct Request {
     bitrate_bps: Option<u32>,
     #[serde(default, deserialize_with = "setting")]
     fps: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Stream(StreamRequest),
+    Audit(AuditCommand),
 }
 
 pub fn parse(
@@ -31,15 +38,27 @@ pub fn parse(
     if line.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(json!({"ok":false,"error":"invalid_request"}));
     }
-    let request: Request = serde_json::from_slice(line)
-        .map_err(|_| json!({"ok": false, "error": "invalid_request"}))?;
+    // Deserialize directly from the line so duplicate keys cannot be overwritten.
+    let mut msg =
+        json!({"type":"command","connection_id":connection,"command_id":command.to_string()});
+    let request = match serde_json::from_slice(line) {
+        Ok(Request::Stream(request)) if !request.op.starts_with("audit_") => request,
+        Ok(Request::Audit(audit)) => {
+            audit
+                .validate()
+                .map_err(|code| json!({"ok":false,"error":code}))?;
+            msg["audit"] = json!(audit);
+            return Ok(msg);
+        }
+        _ => return Err(json!({"ok":false,"error":"invalid_request"})),
+    };
     let id = request.source_id;
     let invalid = |code: &str| json!({"ok":false,"error":code,"source_id":id});
     if !sources.contains(&id) {
         return Err(json!({"ok":false,"error":"unknown_source"}));
     }
-    let mut msg = json!({"type":"command","op":request.op, "source_id":id,
-                          "connection_id":connection,"command_id":command.to_string()});
+    msg["op"] = json!(request.op);
+    msg["source_id"] = json!(id);
     let settings = [
         ("long_edge_px", request.long_edge_px, 640),
         ("bitrate_bps", request.bitrate_bps, 1_000_000),
@@ -70,6 +89,12 @@ pub fn public_result(request: &Value, result: &Value) -> Option<Value> {
     if !matches_response(request, result) {
         return None;
     }
+    if let Some(audit) = request.get("audit") {
+        let public = AuditCommand::deserialize(audit)
+            .ok()
+            .and_then(|cmd| cmd.public_result(result));
+        return Some(public.unwrap_or_else(|| json!({"ok":false,"error":"invalid_result"})));
+    }
     let id = &request["source_id"];
     if result["ok"] == false {
         return Some(json!({"ok":false,"source_id":id,"error":result["error"]}));
@@ -83,8 +108,14 @@ pub fn public_result(request: &Value, result: &Value) -> Option<Value> {
         }
         result["state"] == "streaming"
             && result["path"] == format!("/{}", id.as_str()?)
-            && result["long_edge_px"].as_u64().unwrap_or_default() > 0
-            && result["bitrate_bps"].as_u64().unwrap_or_default() > 0
+            && ["long_edge_px", "bitrate_bps", "fps"].iter().all(|&key| {
+                result[key]
+                    .as_u64()
+                    .is_some_and(|n| (1..=u32::MAX as u64).contains(&n))
+                    && request
+                        .get(key)
+                        .is_none_or(|setting| *setting == result[key])
+            })
             && (10..=30).contains(&result["fps"].as_u64().unwrap_or_default())
     };
     Some(if valid && result["source_id"] == *id {

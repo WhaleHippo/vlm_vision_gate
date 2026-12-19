@@ -1,6 +1,6 @@
 mod command;
 
-use gate_ipc::{Socket, response};
+use gate_ipc::{MAX_CONTROL_LINE, Socket, response};
 use libc::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDHUP, pollfd};
 use serde_json::{Value, json};
 use std::{
@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-const MAX_LINE: usize = 4096;
 struct Client {
     tcp: TcpStream,
     id: String,
@@ -65,8 +64,9 @@ impl Client {
             return Ok(n > 0);
         }
         if events & POLLIN != 0 {
-            let mut buf = [0; MAX_LINE];
-            let n = self.tcp.read(&mut buf[..MAX_LINE - self.input.len()])?;
+            let mut buf = [0; 4096];
+            let limit = (MAX_CONTROL_LINE - self.input.len()).min(buf.len());
+            let n = self.tcp.read(&mut buf[..limit])?;
             self.input.extend_from_slice(&buf[..n]);
             return Ok(n > 0);
         }
@@ -93,7 +93,7 @@ impl Client {
                 }
                 Err(msg) => self.answer(&msg),
             }
-        } else if self.input.len() == MAX_LINE {
+        } else if self.input.len() == MAX_CONTROL_LINE {
             // Never parse the tail of an overlong command as another request.
             let _ = self
                 .tcp
