@@ -25,7 +25,7 @@ struct Pending {
     audit: Socket,
     request: Value,
     scene: Scene,
-    list_version: u64,
+    submitted_version: u64,
     sent: Instant,
 }
 
@@ -113,7 +113,7 @@ impl Filter {
             audit,
             request,
             scene,
-            list_version: self.list_version,
+            submitted_version: self.list_version,
             sent: Instant::now(),
         });
         Ok(())
@@ -135,9 +135,14 @@ impl Filter {
                                     p.sent.elapsed().as_millis()
                                 ),
                             );
-                            // A previously submitted frame can still be accepted.
-                            // Its ACK must not restore a discarded comparison.
-                            if p.list_version == self.list_version {
+                            // Registration and the supervisor's change notice
+                            // travel over different sockets. Trust the actual
+                            // registered version, even when the notice is late.
+                            let version = r.msg["list_version"]
+                                .as_u64()
+                                .unwrap_or(p.submitted_version);
+                            if version >= self.list_version {
+                                self.list_version = version;
                                 self.last = Some(p.scene);
                             }
                         } else {
