@@ -12,7 +12,7 @@
 | 로컬 동영상 파일 | 파일 경로 | 컨테이너 안의 읽기 권한, 영상 트랙과 코덱, 재생 시각에 따른 프레임 공급, 파일 끝 도달 여부 |
 | 네트워크 영상 스트림 | RTSP 주소 | 수신 형식, 단절과 정상 종료 구분, 재연결 시 새 세션 부여 |
 
-어댑터 이름과 지원할 입력 코덱은 구현 전에 정한다. 입력을 열 때 장치 응답, 미디어 헤더, 디코딩 결과를 설정과 대조한다. 확장자만으로 형식을 확정하지 않는다. 형식이 맞지 않으면 해당 입력의 오류를 남기고 다른 입력을 계속 처리한다.
+현재 `v4l2`는 RGB3·MJPG·YUYV, `file`은 H.264 AVC1 MP4, `rtsp`는 H.264 RTSP over TCP를 지원한다. 입력을 열 때 장치 응답, 미디어 헤더, 디코딩 결과를 설정과 대조한다. 확장자만으로 형식을 확정하지 않는다. 형식이 맞지 않으면 해당 입력의 오류를 남기고 다른 입력을 계속 처리한다.
 
 ### 공통 프레임 처리
 
@@ -50,7 +50,7 @@ sources:
 
 - 컨테이너를 `AUDIT_SOURCE_ID=front`로 시작하면 모든 채널은 송출 대기 상태이고 `front`만 [판정 경로](audit.md)로 들어간다. `side`만 송출하거나 두 카메라를 함께 송출해도 `front`만 검사한다.
 - `source_id`는 재연결 후에도 유지한다. 두 입력에 같은 ID를 지정하면 구성을 거부한다. 물리 장치가 여러 대라면 장치 번호가 바뀌어도 식별할 수 있도록 고정 경로나 일련번호를 사용한다.
-- `front` 연결이 끊겨도 `side`를 대신 검사하지 않는다. `front`가 다시 연결되면 새 세션의 첫 정상 이미지를 한 번 판정한다.
+- `front` 연결이 끊겨도 `side`를 대신 검사하지 않는다. `front` 재연결 시 프롬프트가 있으면 새 세션의 첫 정상 이미지 등록을 시도한다.
 - `AUDIT_SOURCE_ID=clip`은 로컬 파일 한 개를, `AUDIT_SOURCE_ID=feed`는 네트워크 스트림 한 개를 검사한다. 두 값은 서로 다른 기동 예시다. `endpoint`의 파일 경로는 컨테이너 기준이며 RTSP 주소는 `gate-ingest`가 접속할 입력 주소다.
 
 ### 입력별 송출 예시
@@ -78,7 +78,7 @@ sources:
 아래는 [터널 등록 방식](#ssh-터널-종료-감지안)을 호스트에 구성한 뒤 사용할 예시다. `operator@d315aop`를 제어 포트로 포워딩할 수 있는 전용 계정과 실제 호스트명으로 바꾼다. `stream-tunnel`은 클라이언트의 요청 이름 예시이며 실제로 실행할 명령은 호스트의 `ForceCommand` 설정으로 고정한다.
 
 ```sh
-while printf '1\n'; do sleep 5; done | ssh -T -S none -o ExitOnForwardFailure=yes \
+ssh -nT -S none -o ExitOnForwardFailure=yes \
   -L 127.0.0.1:18555:127.0.0.1:8555 \
   -L 127.0.0.1:18554:127.0.0.1:8554 operator@d315aop stream-tunnel
 ```
@@ -112,14 +112,14 @@ while printf '1\n'; do sleep 5; done | ssh -T -S none -o ExitOnForwardFailure=ye
 
 ### SSH 터널 종료 감지안
 
-OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로컬 포트에 접속할 때 장치 쪽 TCP 연결을 만든다. 제어 프로그램과 플레이어를 모두 닫아도 SSH 세션은 남을 수 있다. 따라서 아래 제안에서는 [송출 자동 종료](#ssh-터널-종료-기준)를 위해 전용 SSH 세션의 시작과 종료를 제어 TCP 연결 수와 별도로 집계한다. 제어·재생 연결을 특정 세션과 짝짓지 않는다.
+OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로컬 포트에 접속할 때 장치 쪽 TCP 연결을 만든다. 제어 프로그램과 플레이어를 모두 닫아도 SSH 세션은 남을 수 있다. 따라서 [송출 자동 종료](#ssh-터널-종료-기준)를 위해 전용 SSH 세션의 시작과 종료를 제어 TCP 연결 수와 별도로 집계한다. 제어·재생 연결을 특정 세션과 짝짓지 않는다.
 
 1. 외부 프로그램은 스트리밍 전용 SSH 세션 하나와 그 포워딩을 함께 열고 닫는다. 제어·재생 포트 두 개를 포워딩해도 한 세션은 한 번만 센다. 시청 전용으로 재생 포트만 포워딩한 세션도 포함한다. 일반 관리용 SSH 접속과 [판정 결과를 받는 내부망 TCP 연결](d315aop.md#호스트와-컨테이너의-경계)은 제외한다.
-2. 전용 계정에 [`ForceCommand`](https://man.openbsd.org/sshd_config#ForceCommand)를 설정해 호스트의 등록 명령을 실행한다. 이 명령은 세션이 살아 있는 동안 `gate-supervisor`의 전용 Unix 소켓에 연결을 유지한다. [`-S none`](https://man.openbsd.org/ssh.1#S)으로 SSH 연결 공유를 끄고, 원격 명령을 생략하는 [`-N`](https://man.openbsd.org/ssh.1#N)으로 접속하면 이 방식의 등록 명령이 실행되지 않는다.
-3. 호스트의 [`ClientAliveInterval`과 `ClientAliveCountMax`](https://man.openbsd.org/sshd_config.5#ClientAliveInterval)로 SSH 응답을 확인한다. 실제 감지 시간은 확인 주기에 따라 달라질 수 있어 [SSH 연동 시험에서 30초 종료 조건을 확인한다](d315aop.md#기능별-확인-항목).
+2. 전용 계정에 [`ForceCommand`](https://man.openbsd.org/sshd_config#ForceCommand)를 설정해 호스트의 등록 명령을 실행한다. 이 명령은 세션이 살아 있는 동안 `gate-supervisor`의 전용 Unix 소켓에 연결을 유지한다. `-nT`로 표준 입력과 가상 터미널을 사용하지 않아도 된다. [`-S none`](https://man.openbsd.org/ssh.1#S)으로 SSH 연결 공유를 끄고, 원격 명령을 생략하는 [`-N`](https://man.openbsd.org/ssh.1#N)으로 접속하면 이 방식의 등록 명령이 실행되지 않는다.
+3. 호스트의 [`ClientAliveInterval`과 `ClientAliveCountMax`](https://man.openbsd.org/sshd_config.5#ClientAliveInterval)를 [전용 계정에 설정](run.md#ssh와-제어)해 SSH 응답을 확인한다. 실제 감지 시간은 확인 주기에 따라 달라질 수 있어 [SSH 연동 시험에서 30초 종료 조건을 확인한다](d315aop.md#기능별-확인-항목).
 4. `gate-supervisor`는 등록된 터널 ID별로 종료를 처리한다. 마지막 터널의 종료가 확인되면 추가 대기 없이 시작·복구 중인 작업까지 중지한다. 새 터널이 열려도 이전 송출을 자동 재개하지 않는다.
 
-[호스트 등록 명령](../deploy/stream-tunnel)은 SSH의 표준 입력으로 들어온 신호를 전용 소켓으로 전달한다. 이 구현에서는 5초마다 클라이언트가 보낸 신호로 세션의 응답을 확인한다. 30초간 신호가 없으면 등록이 만료된다.
+[호스트 등록 명령](../deploy/stream-tunnel)은 SSH 세션의 표준 출력 파이프가 닫히면 등록 소켓을 닫는다. 세션 종료와 무응답 판정은 호스트 SSH 서버가 담당한다. 표준 입력이 닫히거나 유휴 상태여도 등록을 유지한다. 등록 명령 자체가 종료되면 감독자도 해당 등록을 해제한다.
 
 이 방식은 SSH 세션을 관찰한다. 클라이언트가 세션을 남겨 두고 로컬 포워딩만 해제하면 호스트에서 이를 확인할 수 없다. 포워딩 설정 실패나 마지막 포워딩 해제 시 외부 프로그램도 해당 세션을 종료해야 한다.
 
@@ -127,13 +127,15 @@ OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로
 
 외부 프로그램은 위 예시의 `127.0.0.1:18555`에 TCP 연결을 열고 첫 메시지부터 제어 명령을 보낸다. 요청과 응답은 각각 줄바꿈(LF)으로 끝나는 UTF-8 JSON 객체 한 개다. 각 연결에서는 앞 요청의 응답을 받은 뒤 다음 명령을 보낸다.
 
+아래 표는 송출 명령용이다. 동일한 포트의 [판정 관리 명령](#판정-관리-명령)은 별도의 필드를 사용한다.
+
 | 필드 | `start`에서 생략할 때 | 검증과 적용 |
 | --- | --- | --- |
 | `op` | 필수 | `start`, `update`, `stop` 중 하나를 지정한다. |
 | `source_id` | 필수 | 등록된 카메라 또는 비디오의 입력 ID만 허용한다. 제어 명령으로 장치, 파일 경로, 입력 URL이나 게시 주소를 지정할 수 없다. |
-| `long_edge_px` | 640 | 송출할 긴 변의 상한(양의 정수). [실제 입력 크기](architecture.md#입력-해상도와-처리-크기)가 상한을 넘을 때만 종횡비를 유지해 축소한다. |
+| `long_edge_px` | 640 | 송출할 긴 변의 상한(2 이상인 정수). [실제 입력 크기](architecture.md#입력-해상도와-처리-크기)가 상한을 넘을 때만 종횡비를 유지해 축소한다. |
 | `bitrate_bps` | 1000000 | 양의 정수. 채널별 목표 비트레이트이며 단위는 bit/s다. |
-| `fps` | 예시 기본값 30 | 10~30 사이 정수로 [송출 속도의 상한](#송출-속도와-얼굴-검출)을 지정한다. |
+| `fps` | 30 | 10~30 사이 정수로 [송출 속도의 상한](#송출-속도와-얼굴-검출)을 지정한다. |
 
 `start`와 `update`에는 코덱 선택 필드가 없다. 해상도·비트레이트·FPS 설정을 바꾸거나 인코더를 다시 시작해도 송출 코덱은 H.264로 유지한다.
 
@@ -175,6 +177,51 @@ OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로
 {"ok":true,"source_id":"front","state":"stopped"}
 ```
 
+## 판정 관리 명령
+
+`127.0.0.1:8555`에서 송출과 판정을 함께 제어한다. 외부에서는 위 SSH 포워딩을 사용한다. **이 포트에 연결할 수 있는 모든 프로그램이 프롬프트를 변경하고 대기 건을 폐기할 수 있다.** 별도 인증은 없으므로 포워딩 권한을 제한한다. 관리 연결도 [송출 자동 종료](#송출-자동-종료) 기준에 포함된다.
+
+`AUDIT_SOURCE_ID`로 지정한 한 소스에 적용하며 요청에 `source_id`를 넣지 않는다. LF를 포함한 한 줄은 최대 48 KiB다. UTF-8 JSON의 중복 키, 알 수 없는 필드, 누락된 필수 필드는 거부한다. 길이 초과 시 해당 연결을 닫는다.
+
+| 명령 | `op` 외 필수 필드 | 동작 |
+|---|---|---|
+| `audit_list` | 없음 | 목록 버전과 실행 순서대로 ID·개정 번호를 조회한다. |
+| `audit_add` | `audit_id`, `prompt` | 끝에 추가한다. 첫 개정은 1이며 삭제한 ID를 다시 쓰면 이전 번호보다 커진다. |
+| `audit_update` | `audit_id`, `revision`, `prompt` | 현재 개정과 일치하면 본문을 교체하고 개정 번호를 올린다. |
+| `audit_delete` | `audit_id`, `revision` | 현재 개정과 일치하면 목록에서 제거한다. 등록된 프레임은 기존 목록으로 처리한다. |
+| `audit_reorder` | `list_version`, `order` | 현재 버전과 일치하고 모든 ID가 정확히 한 번씩 들어 있는 배열을 새 실행 순서로 사용한다. |
+| `audit_queue_clear` | 없음 | 처리 중인 프레임과 이후 등록할 프레임은 유지하고 [판정 대기 건](audit.md#판정-큐와-순차-처리)만 제거한다. |
+
+`audit_id`는 UTF-8 기준 최대 64바이트, 새 `prompt`는 JSON 문자열로 직렬화한 따옴표와 이스케이프까지 최대 16 KiB다. 둘 다 공백만 넣을 수 없다. 버전과 개정은 음이 아닌 정수다. [판정 응답 규격](audit.md#판정-응답-규격)에 맞춰 검사 기준을 작성한다.
+
+아래 요청은 초기 목록 버전 1에 `door_closed`만 있을 때 순서대로 보낼 수 있다. 매번 응답을 읽고 실제 반환된 버전과 개정 번호를 다음 요청에 사용한다.
+
+```jsonl
+{"op":"audit_list"}
+{"op":"audit_add","audit_id":"path","prompt":"통로가 비어 있으면 pass, 막혀 있으면 fail, 판단하기 어려우면 unknown으로 판정하고 verdict와 reason을 JSON으로 반환하세요."}
+{"op":"audit_reorder","list_version":2,"order":["path","door_closed"]}
+{"op":"audit_update","audit_id":"path","revision":1,"prompt":"중앙 통로가 비어 있으면 pass, 막혀 있으면 fail, 불확실하면 unknown으로 판정하고 verdict와 reason을 JSON으로 반환하세요."}
+{"op":"audit_delete","audit_id":"path","revision":2}
+```
+
+조회와 목록 변경은 동일한 형식으로 응답한다. 예를 들어 위 순서 변경의 성공 응답에는 다음과 같이 ID와 개정 번호만 나타난다. 프롬프트 본문은 반환하지 않는다.
+
+```json
+{"ok":true,"list_version":3,"audits":[{"audit_id":"path","revision":1},{"audit_id":"door_closed","revision":1}]}
+```
+
+대기 프레임을 폐기하려면 별도로 `{"op":"audit_queue_clear"}`를 보낸다. 대기 프레임이 두 개라면 `{"ok":true,"cleared_frames":2}`를 받는다. 빈 큐도 0건으로 성공한다. 임시 파일 삭제에 실패하면 `spool_cleanup_failed`와 큐에서 실제로 제거한 수를 반환한다. 사진과 저장된 판정 기록, 프롬프트와 목록 버전은 유지한다.
+
+| 오류 예시 | 대응 |
+|---|---|
+| `revision_conflict`, `list_version_conflict`, `audit_exists`, `audit_not_found`, `invalid_order` | `audit_list`로 최신 상태를 읽은 뒤 의도한 변경을 확인한다. |
+| `audit_limit`, `invalid_prompt`, `prompt_too_long` | [목록과 본문 한도](audit.md#프롬프트-목록과-영구-저장)를 확인한다. |
+| `audit_disabled`, `audit_unavailable` | 기동 시 지정한 판정 소스와 판정 노드의 준비 상태를 확인한다. |
+| `state_write_failed` | 상태 마운트의 권한과 남은 공간을 확인한다. 기존 목록은 유지된다. |
+| `busy`, `audit_timeout` | 요청이 몰리거나 적용 결과를 제때 확인하지 못했다. 시간 초과 후에 변경이 확정될 수도 있다. |
+
+연결이 끊기거나 응답이 늦을 때 관리 명령을 자동 재전송하지 않는다. 특히 큐 비우기를 다시 보내면 첫 요청 이후에 등록된 프레임까지 폐기할 수 있다.
+
 ## 연결 수명과 예외 처리
 
 - **제어권** — A가 시작한 `front`를 A와 B 모두 변경하거나 중지할 수 있다. 재생 포트에서는 제어 명령을 받지 않는다. 같은 채널의 명령은 [순서대로 처리](ipc.md#송출-제어-순서)하고 활성 채널의 중복 시작은 거부한다.
@@ -193,14 +240,16 @@ OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로
 | 25 | 30 | 25 | 10 |
 | 30 | 20 | 20 | 10 |
 
-VLM의 GPU 자원을 확보하기 위해 `gate-yunet`은 [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)을 **CPU에서만** 실행한다. 얼굴 위치가 짧은 시간에 크게 변하지 않는다는 전제에서 다음 방식을 제안한다.
+VLM의 GPU 자원을 확보하기 위해 `gate-yunet`은 [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)을 **CPU에서만** 실행한다. 채널별로 FPS 상한을 적용한 뒤 최근 약 1초 동안의 프레임 간격을 측정한다. 재생 시각(PTS)을 사용하고 없으면 단조 시계를 쓴다. 측정 구간 전체에 5ms의 시각 오차를 허용한다.
 
 1. **실제 송출이 10 FPS 이하이면 매 프레임 새로 검출한다.** 10 FPS를 넘을 때만 채널별 송출 시각을 100ms 구간으로 나눠 각 구간의 첫 프레임에서 검출한다. 프레임이 없는 구간은 건너뛴다.
 2. `gate-yunet`이 검출 좌표를 요청 이미지의 픽셀 단위로 환산해 돌려준다. `gate-stream`은 요청과 [프레임 식별자](ipc.md)가 일치하는 응답만 받아 좌표를 검증하고 송출 크기에 맞춰 블러 영역을 정한다.
 3. 10 FPS를 넘는 채널에서는 같은 구간의 후속 프레임에 유효한 좌표를 재사용해 블러를 적용한다. 30 FPS에서는 보통 세 장 중 첫 장에서 검출하고 다음 두 장에서 좌표를 재사용한다.
-4. 다음 구간이 시작되거나 송출 중지·재시작, 세션·해상도 변경이 발생하면 이전 좌표를 폐기한다. 미검출·오류·시간 초과에도 좌표를 지우고 늦게 온 응답은 무시한다. 입력 사이에 좌표를 공유하지 않는다.
+4. 다음 구간이 시작되거나 송출 중지·재시작, 세션·해상도 변경, 검출기 종료 통지가 발생하면 이전 좌표를 폐기한다. 미검출·오류·시간 초과에도 좌표를 지우고 늦게 온 응답은 무시한다. 입력 사이에 좌표를 공유하지 않는다.
 
 [저장용 판정 사진](storage.md)은 입력 해상도를 유지하고 사진마다 CPU YuNet을 별도로 실행한다. 스트리밍의 10 FPS 제한과 좌표 재사용은 송출 경로에만 적용한다.
+
+H.264 인코더의 프레임당 비트 예산은 실제 송출 속도에 맞춘다. 처음에는 요청 FPS 상한으로 설정하고 약 1초마다 키프레임 경계에서 보정한다. 5% 이내의 작은 변동은 유지한다. 인코더에는 kbit/s 단위로 올림해 전달하며, 실제 비트레이트는 영상 내용에 따라 달라질 수 있다.
 
 ## 예외 송출
 
@@ -238,7 +287,7 @@ VLM의 GPU 자원을 확보하기 위해 `gate-yunet`은 [YuNet](https://github.
 
 Linux에서 컨테이너가 [호스트 네트워크](https://docs.docker.com/engine/network/drivers/host/)를 공유하는 구성을 전제로 한다. `gate-control`과 MediaMTX는 각각 호스트 루프백에만 바인딩한다. Docker 포트 공개 옵션은 사용하지 않는다. 이때 컨테이너의 다른 수신 소켓도 호스트 네트워크에 열리므로 자체 모듈 사이에는 [Unix 도메인 소켓](ipc.md)을 사용한다.
 
-아래는 [MediaMTX v1.22.1 설정 참조](https://mediamtx.org/docs/references/configuration-file)를 기준으로 한 네트워크·경로 항목 발췌다. 권한 설정은 이 예시에서 생략했다. 실제 배포 버전과 `gate-stream`의 게시용 인증 정보는 별도로 결정한다.
+아래는 [MediaMTX v1.22.1 설정 참조](https://mediamtx.org/docs/references/configuration-file)를 기준으로 한 네트워크·경로 항목 발췌다. 권한 설정은 이 예시에서 생략했다. [배포 이미지](../Dockerfile)는 v1.22.1을 사용한다. 게시용 계정 정보는 [실행 환경변수](run.md#설정과-마운트)로 전달한다.
 
 ```yaml
 rtsp: true

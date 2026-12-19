@@ -226,7 +226,7 @@ fn mp4_playback_two_routes_stall_resubscribe_and_eof() {
     assert_eq!(s.buffers[0].bytes(), b.buffers[0].bytes());
     assert!(b.buffers[0].bytes()[0] > 190);
     assert!(start.elapsed() >= Duration::from_millis(350));
-    // Stop reading the stream long enough to fill its kernel and application queues.
+    // Stop reading the stream. The three-frame limit includes the kernel queue.
     for expected in [11, 16, 21] {
         assert_eq!(frame(&audit, &session).msg["frame_id"], expected);
     }
@@ -234,6 +234,7 @@ fn mp4_playback_two_routes_stall_resubscribe_and_eof() {
     while ids.last().copied().unwrap_or(0) < 21 {
         ids.push(frame(&stream, &session).msg["frame_id"].as_u64().unwrap());
     }
+    assert!(ids.iter().filter(|&&id| id <= 21).count() <= 3, "{ids:?}");
     assert!(ids.windows(2).any(|w| w[1] > w[0] + 1), "{ids:?}");
     node.control
         .send_msg(&json!({"type":"unsubscribe","source_id":"clip","route":"stream"}))

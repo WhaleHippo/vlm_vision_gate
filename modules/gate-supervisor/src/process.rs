@@ -109,6 +109,18 @@ impl Worker {
         if env::var_os("GATE_CONTAINER").is_some() {
             // The host test fixture must never bypass the image's mount check.
             cmd.env_remove("GATE_TEST_STORAGE_DIR");
+            if *node != Audit {
+                // Only the audit worker may acquire the spool group on exec.
+                // SAFETY: the hook only makes a prctl syscall and reads errno.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         if !matches!(node, Stream(_)) {
             cmd.env_remove("GATE_PUBLISH_PASSWORD");
@@ -168,6 +180,12 @@ impl Worker {
                         return;
                     }
                     self.ready = true;
+                    if *node == Audit
+                        && let Some(version) = packet.msg["list_version"].as_u64()
+                    {
+                        // A process may have saved a new list just before losing the reply.
+                        events.push(Event::AuditReady(version));
+                    }
                 }
                 Ok(packet) if packet.buffers.is_empty() => {
                     events.push(Event::Message(node.clone(), packet.msg))
@@ -185,6 +203,7 @@ impl Worker {
 }
 
 pub enum Event {
+    AuditReady(u64),
     Message(Node, Value),
     Exited(Node, bool),
 }

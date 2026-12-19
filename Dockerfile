@@ -35,9 +35,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         find "$src" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'notice*' \) -exec cp {} "/out/licenses/$pkg/" \;; \
       done; \
     done; \
-    mkdir -p /out/run/vision-gate /out/run/vision-tunnel /out/var/spool/vision-gate/audit; \
-    chown 1000:1000 /out/run/vision-gate /out/run/vision-tunnel /out/var/spool/vision-gate/audit; \
-    chmod 700 /out/run/vision-gate /out/var/spool/vision-gate/audit
+    chgrp 60001 /out/bin/gate-audit; chmod 2755 /out/bin/gate-audit; \
+    install -d -o 0 -g 60001 -m 710 /out/var/spool/vision-gate; \
+    install -d -o 1000 -g 60001 -m 700 /out/var/spool/vision-gate/audit; \
+    install -d -o 1000 -g 1000 -m 700 /out/run/vision-gate /out/var/lib/vision-gate/config; \
+    install -d -o 1000 -g 1000 -m 755 /out/run/vision-tunnel
 COPY deploy/notices/runtime.txt /out/licenses/
 
 FROM scratch

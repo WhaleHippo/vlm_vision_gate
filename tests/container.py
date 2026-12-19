@@ -66,6 +66,14 @@ def check(image, video, model, work, server):
                 player.play()
                 assert player.next_frame() != player.next_frame()
             wait(lambda: docker("logs", cid).count(" registered") >= 2)
+            # A regular process with the image's default UID and GID must
+            # fail while traversing the spool, before looking up sources.yaml.
+            try:
+                docker("exec", "--env", f"GATE_CONFIG_DIR={SPOOL}", cid, "/bin/gate-supervisor")
+            except subprocess.CalledProcessError as exc:
+                assert "PermissionDenied" in exc.output, exc.output
+            else:
+                raise AssertionError("non-audit user could traverse the private spool")
             docker("cp", f"{cid}:{SPOOL}", str(work / "before"))
             assert any((work / "before").glob("*.pending"))
             server.release.set()

@@ -8,6 +8,7 @@ use rtsp::{Endpoint, Publisher};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io,
     net::{Shutdown, TcpStream},
     process::ExitCode,
@@ -70,6 +71,7 @@ struct Commands {
     stopped: bool,
     shutdown: bool,
     detector: Weak<Socket>,
+    detector_epoch: u64,
     publisher: Weak<TcpStream>,
 }
 
@@ -86,6 +88,14 @@ impl Control {
             if msg["type"] == "shutdown" {
                 self.stop(true);
                 return;
+            }
+            if msg["type"] == "detector_reset" {
+                let mut c = self.0.lock().unwrap();
+                c.detector_epoch += 1;
+                if let Some(socket) = c.detector.upgrade() {
+                    let _ = socket.shutdown();
+                }
+                continue;
             }
             if msg["type"] != "configure" || msg["source_id"] != initial.source_id {
                 continue;
@@ -134,6 +144,10 @@ impl Control {
         }
         c.detector = Arc::downgrade(socket);
         Ok(())
+    }
+
+    fn detector_epoch(&self) -> u64 {
+        self.0.lock().unwrap().detector_epoch
     }
 
     fn watch_publisher(&self, socket: &Arc<TcpStream>) -> io::Result<()> {
@@ -211,24 +225,61 @@ struct Clock {
     start: Option<(Option<i64>, u64)>,
     last_slot: Option<u64>,
     last_idr: u64,
+    // One second of published media time, with one timestamp at its left edge.
+    times: VecDeque<u64>,
 }
+
+const SECOND: u64 = 1_000_000_000;
+const JITTER: u64 = 5_000_000;
 
 impl Clock {
     // Media time follows the paced input. Fall back to the local monotonic
     // clock for sources without PTS. Empty presentation slots stay empty.
-    fn sample(&mut self, pts: Option<i64>, now: u64, fps: u32) -> Option<(u64, u64)> {
+    fn sample(&mut self, pts: Option<i64>, now: u64, fps: u32) -> Option<(u64, bool)> {
         let (base, wall) = *self.start.get_or_insert((pts, now));
-        let (ns, tolerance) = match pts.zip(base) {
-            Some((t, t0)) if t >= t0 => (t.abs_diff(t0), 1_000),
-            _ => (now.saturating_sub(wall), 2_000_000),
+        let ns = match pts.zip(base) {
+            Some((t, t0)) if t >= t0 => t.abs_diff(t0),
+            _ => now.saturating_sub(wall),
         };
-        let time = u128::from(ns) + tolerance;
-        let slot = (time * u128::from(fps) / 1_000_000_000) as u64;
+        let slot =
+            (u128::from(ns.saturating_add(JITTER)) * u128::from(fps) / u128::from(SECOND)) as u64;
         if self.last_slot.is_some_and(|last| slot <= last) {
             return None;
         }
         self.last_slot = Some(slot);
-        Some((ns, (time / 100_000_000) as u64))
+        while self
+            .times
+            .get(1)
+            .is_some_and(|&t| ns.saturating_sub(t) >= SECOND)
+        {
+            self.times.pop_front();
+        }
+        // Estimate actual FPS after capping. Apply jitter once to the entire
+        // span so a 99/101 ms cadence still gets one detection per picture.
+        let slow = fps <= 10
+            || self.times.front().is_none_or(|&t| {
+                ns.saturating_sub(t).saturating_add(JITTER)
+                    >= self.times.len() as u64 * (SECOND / 10)
+            });
+        let window = |t: u64| t.saturating_add(1_000) / (SECOND / 10);
+        let detect = slow || self.times.back().is_none_or(|&t| window(t) != window(ns));
+        self.times.push_back(ns);
+        Some((ns, detect))
+    }
+
+    // h264r divides its ABR setting by the nominal FPS in the SPS. Compensate
+    // for a slower observed cadence without changing the advertised VFR timing.
+    fn abr_kbps(&self, settings: &Settings) -> u32 {
+        if self.times.len() < 2 {
+            return settings.bitrate_bps.div_ceil(1000);
+        }
+        let span = self.times.back().unwrap() - self.times.front().unwrap();
+        let intervals = (self.times.len() - 1) as u128;
+        let nominal = u128::from(SECOND) * intervals;
+        let actual = u128::from(span) * u128::from(settings.fps);
+        let kbps =
+            (u128::from(settings.bitrate_bps) * actual.max(nominal)).div_ceil(nominal * 1000);
+        kbps.min(u128::from(u32::MAX)) as u32
     }
 }
 
@@ -238,6 +289,7 @@ struct Live {
     output: Size,
     clock: Clock,
     encoder: h264r::Encoder,
+    abr_kbps: u32,
     publisher: Publisher,
 }
 
@@ -250,15 +302,19 @@ impl Live {
     ) -> Result<Self, &'static str> {
         let input = dimensions(frame);
         let output = video::output(input, settings.long_edge_px)?;
-        let (encoder, record) = video::encoder(settings, output)?;
+        let clock = Clock::default();
+        let abr_kbps = clock.abr_kbps(settings);
+        let encoder = video::encoder(settings, output, abr_kbps)?;
+        let record = video::config_record(&encoder)?;
         let publisher = Publisher::open(endpoint, &settings.source_id, record, control)
             .map_err(|_| "publish_failed")?;
         Ok(Self {
             session: frame.msg["session_id"].as_str().unwrap().to_owned(),
             input,
             output,
-            clock: Clock::default(),
+            clock,
             encoder,
+            abr_kbps,
             publisher,
         })
     }
@@ -270,7 +326,7 @@ impl Live {
         faces: &mut Faces,
         control: &Control,
     ) -> Result<(), &'static str> {
-        let Some((ns, window)) =
+        let Some((ns, detect)) =
             self.clock
                 .sample(frame.msg["pts_ns"].as_i64(), monotonic_ns(), settings.fps)
         else {
@@ -281,7 +337,7 @@ impl Live {
             frame,
             self.input,
             base,
-            window,
+            detect,
             &settings.yunet_socket,
             control,
         );
@@ -289,8 +345,16 @@ impl Live {
             return Err("cancelled");
         }
         // Keep late viewers close to an IDR even when the camera is slow.
-        if ns.saturating_sub(self.clock.last_idr) >= 1_000_000_000 {
-            self.encoder.request_keyframe();
+        if ns.saturating_sub(self.clock.last_idr) >= SECOND {
+            let target = self.clock.abr_kbps(settings);
+            // ABR is immutable in h264r. Switch at an IDR, keeping the same
+            // RTSP publication and parameter sets. Ignore minor cadence noise.
+            if self.abr_kbps.abs_diff(target) > self.abr_kbps / 20 {
+                self.encoder = video::encoder(settings, self.output, target)?;
+                self.abr_kbps = target;
+            } else {
+                self.encoder.request_keyframe();
+            }
         }
         let pts = ((u128::from(ns) * 90_000 + 500_000_000) / 1_000_000_000) as i64;
         let packet = video::encode(&mut self.encoder, &image, pts)?;
@@ -343,6 +407,14 @@ fn stream(
             thread::sleep(Duration::from_millis(2));
             continue;
         };
+        if let Some(previous) = &applied
+            && previous.generation != desired.generation
+            && let Err(error) = video::output(dimensions(&frame), desired.long_edge_px)
+        {
+            // Keep serving the current publisher on unsupported updates.
+            control.notify(mgmt, &desired.state(Some(error), true))?;
+            desired = previous.clone();
+        }
         let configure = applied
             .as_ref()
             .is_none_or(|s| s.generation != desired.generation);
@@ -363,7 +435,6 @@ fn stream(
         // then explicitly re-open the last good settings if the update fails.
         drop(live.take());
         let mut begin = |settings: &Settings| {
-            faces.reset();
             let mut current = Live::start(settings, endpoint, &frame, control)?;
             current.publish(settings, &frame, &mut faces, control)?;
             Ok::<_, &'static str>(current)
@@ -453,25 +524,77 @@ mod tests {
             for fps in [10, 20, 25, 30] {
                 for pts in [true, false] {
                     let mut clock = Clock::default();
-                    let mut windows = Vec::new();
+                    let mut detections = Vec::new();
                     for n in 0..source {
                         let ns = n * 1_000_000_000u64 / source;
-                        if let Some((_, window)) = clock.sample(pts.then_some(ns as i64), ns, fps) {
-                            windows.push(window);
+                        if let Some((_, detect)) = clock.sample(pts.then_some(ns as i64), ns, fps) {
+                            detections.push(detect);
                         }
                     }
-                    assert_eq!(windows.len(), source.min(fps as u64) as usize);
+                    assert_eq!(detections.len(), source.min(fps as u64) as usize);
                     if source == 30 && fps == 30 {
                         assert!(
-                            windows
+                            detections
                                 .chunks_exact(3)
-                                .all(|c| c[0] == c[1] && c[1] == c[2])
+                                .all(|c| c == [true, false, false])
                         );
                     }
-                    windows.dedup();
-                    assert_eq!(windows.len(), source.min(10) as usize);
+                    assert_eq!(
+                        detections.into_iter().filter(|d| *d).count(),
+                        source.min(10) as usize
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn jittered_ten_fps_is_sampled_and_detected_in_full() {
+        for fps in [10, 20, 30] {
+            for pts in [true, false] {
+                let mut clock = Clock::default();
+                for i in 0..40 {
+                    let ns = (i * 100 - i % 2) * 1_000_000;
+                    assert_eq!(
+                        clock.sample(pts.then_some(ns as i64), ns, fps),
+                        Some((ns, true))
+                    );
+                }
+            }
+        }
+        // The requested cap also guarantees at most ten samples per second,
+        // even when one accepted picture is late and the next is early.
+        let mut clock = Clock::default();
+        for ms in [
+            0, 170, 240, 340, 414, 511, 632, 765, 864, 916, 1040, 1180, 1260, 1299,
+        ] {
+            let ns = ms * 1_000_000;
+            assert_eq!(clock.sample(None, ns, 10), Some((ns, true)));
+        }
+    }
+
+    #[test]
+    fn abr_tracks_published_rate_and_recovers_at_the_cap() {
+        for fps in [10, 30] {
+            let settings = Settings {
+                source_id: "front".into(),
+                listen: "stream".into(),
+                yunet_socket: "detect".into(),
+                generation: 1,
+                long_edge_px: 640,
+                bitrate_bps: 1_000_000,
+                fps,
+            };
+            let mut clock = Clock::default();
+            assert_eq!(clock.abr_kbps(&settings), 1000);
+            for n in 0..=5 {
+                clock.sample(None, n * SECOND / 5, fps).unwrap();
+            }
+            assert_eq!(clock.abr_kbps(&settings), 1000 * fps / 5);
+            for n in 1..=60 {
+                clock.sample(None, SECOND + n * SECOND / 60, fps);
+            }
+            assert_eq!(clock.abr_kbps(&settings), 1000);
         }
     }
 }

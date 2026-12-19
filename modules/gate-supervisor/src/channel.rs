@@ -19,9 +19,9 @@ pub struct Clients {
 }
 
 pub struct Request {
-    msg: Value,
+    pub msg: Value,
     epoch: u64,
-    received: Instant,
+    pub received: Instant,
 }
 
 impl Request {
@@ -33,13 +33,16 @@ impl Request {
         }
     }
 
-    pub fn reply(&self, pool: &Pool, clients: &Clients, result: Result<Option<Settings>, &str>) {
+    pub fn connected(&self, clients: &Clients) -> bool {
         // A restarted control process can legitimately re-use both IDs.
-        if self.epoch != clients.epoch
-            || !clients
+        self.epoch == clients.epoch
+            && clients
                 .open
                 .contains(self.msg["connection_id"].as_str().unwrap())
-        {
+    }
+
+    pub fn reply(&self, pool: &Pool, clients: &Clients, result: Result<Option<Settings>, &str>) {
+        if !self.connected(clients) {
             return;
         }
         let id = &self.msg["source_id"];
@@ -74,7 +77,11 @@ impl Settings {
         let edge = number("long_edge_px", base.map(|s| s.edge))?;
         let bitrate = number("bitrate_bps", base.map(|s| s.bitrate))?;
         let fps = number("fps", base.map(|s| s.fps))?;
-        (edge > 0 && bitrate > 0 && (10..=30).contains(&fps)).then_some(Self { edge, bitrate, fps })
+        (edge >= 2 && bitrate > 0 && (10..=30).contains(&fps)).then_some(Self {
+            edge,
+            bitrate,
+            fps,
+        })
     }
 
     fn write(&self, msg: &mut Value) {

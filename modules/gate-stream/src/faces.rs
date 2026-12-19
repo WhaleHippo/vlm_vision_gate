@@ -83,7 +83,7 @@ fn blur(base: &RgbImage, (iw, ih): Size, faces: &[Face]) -> Result<RgbImage, &'s
 
 #[derive(Default)]
 pub struct Faces {
-    window: Option<u64>,
+    detector_epoch: u64,
     regions: Vec<Face>,
     detections: u64,
     empty: u64,
@@ -91,25 +91,26 @@ pub struct Faces {
 }
 
 impl Faces {
-    pub fn reset(&mut self) {
-        self.window = None;
-        self.regions.clear();
-    }
-
     pub fn process(
         &mut self,
         frame: &Packet,
         input: Size,
         base: RgbImage,
-        window: u64,
+        fresh: bool,
         path: &str,
         control: &Control,
     ) -> RgbImage {
         let start = monotonic_ns();
-        let fresh = self.window != Some(window);
+        let epoch = control.detector_epoch();
         let result = (|| {
+            if self.detector_epoch != epoch {
+                self.detector_epoch = epoch;
+                self.regions.clear();
+                if !fresh {
+                    return Err("detector_reset");
+                }
+            }
             if fresh {
-                self.window = Some(window);
                 self.regions.clear();
                 self.detections += 1;
                 self.regions = detect(path, frame, control)?;
@@ -120,7 +121,11 @@ impl Faces {
             if self.regions.is_empty() {
                 return Ok(None);
             }
-            blur(&base, input, &self.regions).map(Some)
+            let blurred = blur(&base, input, &self.regions)?;
+            if control.detector_epoch() != epoch {
+                return Err("detector_reset");
+            }
+            Ok(Some(blurred))
         })();
         if fresh || result.is_err() {
             let status = match &result {

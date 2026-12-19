@@ -25,11 +25,13 @@ struct Pending {
     audit: Socket,
     request: Value,
     scene: Scene,
+    submitted_version: u64,
     sent: Instant,
 }
 
 #[derive(Default)]
 struct Filter {
+    list_version: u64,
     latest: Option<(u64, u64)>,
     dimensions: Option<(u64, u64)>,
     waiting: VecDeque<Packet>,
@@ -45,6 +47,13 @@ fn log(m: &Value, reason: &str) {
 }
 
 impl Filter {
+    fn audit_changed(&mut self, version: u64) {
+        if version > self.list_version {
+            self.list_version = version;
+            self.last = None;
+        }
+    }
+
     fn receive(&mut self, p: Packet, source: &str) {
         let m = &p.msg;
         if m["source_id"] != source {
@@ -104,6 +113,7 @@ impl Filter {
             audit,
             request,
             scene,
+            submitted_version: self.list_version,
             sent: Instant::now(),
         });
         Ok(())
@@ -125,7 +135,16 @@ impl Filter {
                                     p.sent.elapsed().as_millis()
                                 ),
                             );
-                            self.last = Some(p.scene);
+                            // Registration and the supervisor's change notice
+                            // travel over different sockets. Trust the actual
+                            // registered version, even when the notice is late.
+                            let version = r.msg["list_version"]
+                                .as_u64()
+                                .unwrap_or(p.submitted_version);
+                            if version >= self.list_version {
+                                self.list_version = version;
+                                self.last = Some(p.scene);
+                            }
                         } else {
                             log(&p.request, "enqueue_rejected");
                         }
@@ -162,6 +181,9 @@ fn run(management: &Socket, configure: &Value) -> io::Result<()> {
     loop {
         match management.recv() {
             Ok(p) if p.msg["type"] == "shutdown" => return Ok(()),
+            Ok(p) if p.msg["type"] == "audit_changed" => {
+                filter.audit_changed(p.msg["list_version"].as_u64().unwrap());
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             _ => return Err(io::ErrorKind::UnexpectedEof.into()),
         }

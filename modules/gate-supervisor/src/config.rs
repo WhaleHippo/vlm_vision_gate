@@ -44,6 +44,13 @@ fn path(key: &str, default: &str) -> PathBuf {
 
 impl Config {
     pub fn load() -> io::Result<Self> {
+        // Reject an accidental --group-add or user override that would
+        // let the supervisor and every child traverse the private spool.
+        if env::var_os("GATE_CONTAINER").is_some()
+            && fs::symlink_metadata("/var/spool/vision-gate/audit").is_ok()
+        {
+            return Err(io::Error::other("audit spool is not isolated"));
+        }
         let dir = path("GATE_CONFIG_DIR", "/etc/vision-gate");
         let registry: Registry = serde_yaml::from_reader(File::open(dir.join("sources.yaml"))?)
             .map_err(|_| io::Error::other("invalid sources.yaml"))?;

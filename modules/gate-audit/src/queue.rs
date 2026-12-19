@@ -3,14 +3,12 @@ use crate::{
     spool,
 };
 use gate_ipc::{Buffer, Packet, response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io,
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, Receiver, Sender},
-    },
+    sync::{Arc, Condvar, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -18,8 +16,13 @@ use std::{
 // spooled job and pending store acknowledgements, even for tiny frames.
 const MAX_MEMORY_JOBS: usize = 256;
 
+struct Frame {
+    scripts: Arc<[Script]>,
+    buffers: [Buffer; 2],
+}
+
 enum Payload {
-    Memory([Buffer; 2]),
+    Memory(Frame),
     Disk(spool::Pending),
 }
 
@@ -59,42 +62,61 @@ struct Waiting {
 
 pub struct Job {
     pub msg: Value,
+    pub scripts: Arc<[Script]>,
     pub original: Buffer,
     pub inference: Buffer,
 }
 
+#[derive(Default)]
+struct Fifo {
+    waiting: Mutex<VecDeque<Waiting>>,
+    ready: Condvar,
+}
+
 pub struct Queue {
-    send: Sender<Waiting>,
+    fifo: Arc<Fifo>,
     usage: Arc<Mutex<Usage>>,
     run: u128,
     seq: u64,
 }
 
-pub struct Worker(Receiver<Waiting>);
+pub struct Worker(Arc<Fifo>);
 
-fn header(frame: &Value, audit: &Script) -> io::Result<Vec<u8>> {
-    #[derive(Serialize)]
-    struct Header<'a> {
-        frame: &'a Value,
-        audit: &'a Script,
+// Serialize borrowed fields when reserving capacity. Disk entries keep no
+// prompt text in RAM and restore the owned snapshot after integrity checks.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header<F, A> {
+    frame: F,
+    audits: A,
+}
+
+fn restore(file: spool::Pending, msg: &Value, bytes: usize) -> io::Result<Frame> {
+    let (header, buffers) = file.restore(msg, bytes)?;
+    let saved: Header<Value, Vec<Script>> = serde_json::from_slice(&header)?;
+    if saved.frame != *msg || saved.audits.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(serde_json::to_vec(&Header { frame, audit })?)
+    Ok(Frame {
+        scripts: saved.audits.into(),
+        buffers,
+    })
 }
 
 pub fn channel() -> (Queue, Worker) {
-    let (send, recv) = mpsc::channel();
+    let fifo = Arc::new(Fifo::default());
     let run = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     (
         Queue {
-            send,
+            fifo: Arc::clone(&fifo),
             usage: Arc::default(),
             run,
             seq: 0,
         },
-        Worker(recv),
+        Worker(fifo),
     )
 }
 
@@ -136,7 +158,12 @@ impl Queue {
         })
     }
 
-    fn push(&mut self, p: Packet, config: &Config) -> Result<String, &'static str> {
+    fn push(
+        &mut self,
+        p: Packet,
+        config: &Config,
+        scripts: Arc<[Script]>,
+    ) -> Result<String, &'static str> {
         let Packet { mut msg, buffers } = p;
         if msg["source_id"] != config.routes.source_id {
             return Err("wrong_source");
@@ -148,32 +175,52 @@ impl Queue {
         if !valid_images(&msg) {
             return Err("invalid_dimensions");
         }
+        if scripts.is_empty() {
+            return Err("no_prompts");
+        }
         self.seq += 1;
         let id = format!("req-{}-{}", self.run, self.seq);
         msg["request_id"] = json!(id);
         msg["sequence"] = json!(self.seq);
-        let header = header(&msg, &config.script).map_err(|_| "invalid_metadata")?;
+        let header = serde_json::to_vec(&Header {
+            frame: &msg,
+            audits: &*scripts,
+        })
+        .map_err(|_| "invalid_metadata")?;
         let bytes = header.len() + buffers.iter().map(|b| b.bytes().len()).sum::<usize>();
         let slot = self.reserve(config, bytes)?;
         let payload = if slot.memory > 0 {
-            Payload::Memory(buffers.try_into().map_err(|_| "invalid_buffer")?)
+            Payload::Memory(Frame {
+                scripts,
+                buffers: buffers.try_into().map_err(|_| "invalid_buffer")?,
+            })
         } else {
             Payload::Disk(
                 spool::Pending::write(&config.spool, &id, &header, &buffers)
                     .map_err(|_| "spool_write_failed")?,
             )
         };
-        self.send
-            .send(Waiting { slot, msg, payload })
-            .map_err(|_| "worker_stopped")?;
+        self.fifo
+            .waiting
+            .lock()
+            .unwrap()
+            .push_back(Waiting { slot, msg, payload });
+        self.fifo.ready.notify_one();
         Ok(id)
     }
 
-    pub fn register(&mut self, p: Packet, config: &Config) -> Value {
+    pub fn register(
+        &mut self,
+        p: Packet,
+        config: &Config,
+        scripts: Arc<[Script]>,
+        list_version: u64,
+    ) -> Value {
         let mut ack = response(&p.msg, None);
-        let result = match self.push(p, config) {
+        let result = match self.push(p, config, scripts) {
             Ok(id) => {
                 ack["request_id"] = json!(id);
+                ack["list_version"] = json!(list_version);
                 "registered"
             }
             Err(reason) => {
@@ -188,31 +235,62 @@ impl Queue {
         );
         ack
     }
+
+    pub fn clear(&mut self) -> (usize, Option<&'static str>) {
+        // The dispatcher is the only producer. Detach exactly the entries
+        // still waiting at this point; never touch the worker's active job.
+        let pending = std::mem::take(&mut *self.fifo.waiting.lock().unwrap());
+        let count = pending.len();
+        let mut error = None;
+        for item in pending {
+            if let Payload::Disk(file) = item.payload
+                && let Err(e) = file.discard()
+            {
+                eprintln!(
+                    "gate-audit request={} spool_cleanup_failed {:?}",
+                    item.msg["request_id"],
+                    e.kind()
+                );
+                error = Some("spool_cleanup_failed");
+            }
+        }
+        (count, error)
+    }
 }
 
 impl Worker {
-    pub fn next(&self, script: &Script, wait: std::time::Duration) -> Option<Job> {
-        let Waiting { slot, msg, payload } = self.0.recv_timeout(wait).ok()?;
+    pub fn next(&self, wait: std::time::Duration) -> Option<Job> {
+        let (mut pending, _) = self
+            .0
+            .ready
+            .wait_timeout_while(self.0.waiting.lock().unwrap(), wait, |items| {
+                items.is_empty()
+            })
+            .unwrap();
+        let Waiting { slot, msg, payload } = pending.pop_front()?;
         let bytes = slot.bytes;
         drop(slot);
-        let [original, inference] = match payload {
-            Payload::Memory(buffers) => buffers,
-            Payload::Disk(file) => {
-                match header(&msg, script).and_then(|h| file.restore(&msg, &h, bytes)) {
-                    Ok(buffers) => buffers,
-                    Err(e) => {
-                        eprintln!(
-                            "gate-audit request={} spool_restore_failed {:?}",
-                            msg["request_id"],
-                            e.kind()
-                        );
-                        return None;
-                    }
+        drop(pending);
+        let Frame {
+            scripts,
+            buffers: [original, inference],
+        } = match payload {
+            Payload::Memory(frame) => frame,
+            Payload::Disk(file) => match restore(file, &msg, bytes) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    eprintln!(
+                        "gate-audit request={} spool_restore_failed {:?}",
+                        msg["request_id"],
+                        e.kind()
+                    );
+                    return None;
                 }
-            }
+            },
         };
         Some(Job {
             msg,
+            scripts,
             original,
             inference,
         })

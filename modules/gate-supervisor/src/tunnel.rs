@@ -6,14 +6,13 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 pub struct Tunnels {
     listener: UnixListener,
     path: PathBuf,
     inode: u64,
-    sessions: Vec<(UnixStream, Instant)>,
+    sessions: Vec<UnixStream>,
 }
 
 impl Tunnels {
@@ -40,13 +39,13 @@ impl Tunnels {
         self.sessions.is_empty()
     }
 
-    // Each dedicated SSH session holds one connection. Only bytes relayed from
-    // that session count as heartbeats. Control and playback activity is irrelevant.
-    pub fn lost_last(&mut self, now: Instant) -> bool {
+    // sshd probes the actual SSH transport. An idle forwarding session has
+    // no application traffic, so expire it only when its registration closes.
+    pub fn lost_last(&mut self) -> bool {
         for _ in 0..64 {
             match self.listener.accept() {
                 Ok((socket, _)) if socket.set_nonblocking(true).is_ok() => {
-                    self.sessions.push((socket, now))
+                    self.sessions.push(socket)
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 _ => {
@@ -56,19 +55,11 @@ impl Tunnels {
             }
         }
         let active = !self.empty();
-        self.sessions.retain_mut(|(socket, last)| {
-            if now.duration_since(*last) >= Duration::from_secs(30) {
-                return false;
-            }
-            match socket.read(&mut [0; 4096]) {
-                Ok(0) => false,
-                Ok(_) => {
-                    *last = now;
-                    true
-                }
+        self.sessions
+            .retain_mut(|socket| match socket.read(&mut [0; 4096]) {
+                Ok(n) => n > 0,
                 Err(err) => matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock),
-            }
-        });
+            });
         active && self.empty()
     }
 }
@@ -88,23 +79,21 @@ impl Drop for Tunnels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
-    fn independent_ssh_heartbeats() {
+    fn idle_sessions_are_counted_until_sshd_closes_each_registration() {
         let path = std::env::temp_dir().join(format!("gate-tunnels-{}.sock", std::process::id()));
         let mut sessions = Tunnels::bind(&path).unwrap();
-        let _silent = UnixStream::connect(&path).unwrap();
-        let mut active = UnixStream::connect(&path).unwrap();
-        let start = Instant::now();
-        let tick = |secs| start + Duration::from_secs(secs);
-        assert!(!sessions.lost_last(start));
-        active.write_all(b"1").unwrap();
-        assert!(!sessions.lost_last(tick(29)));
-        assert!(!sessions.lost_last(tick(30)));
+        let first = UnixStream::connect(&path).unwrap();
+        let second = UnixStream::connect(&path).unwrap();
+        assert!(!sessions.lost_last());
+        assert_eq!(sessions.sessions.len(), 2);
+        drop(first);
+        assert!(!sessions.lost_last());
         assert_eq!(sessions.sessions.len(), 1);
-        assert!(!sessions.lost_last(tick(58)));
-        assert!(sessions.lost_last(tick(59)));
-        assert!(!sessions.lost_last(tick(60)));
+        assert!(!sessions.lost_last());
+        drop(second);
+        assert!(sessions.lost_last());
+        assert!(!sessions.lost_last());
     }
 }

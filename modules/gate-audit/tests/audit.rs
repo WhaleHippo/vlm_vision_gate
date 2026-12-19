@@ -2,6 +2,7 @@ use gate_ipc::{Buffer, Listener, Packet, Role, Socket, image, matches_response, 
 use serde_json::{Value, json};
 use std::{
     env, fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -21,6 +22,7 @@ fn launch(root: &Path, settings: &[(&str, &str)]) -> (Child, Socket, Value) {
         .env_clear()
         .env("GATE_CONFIG_DIR", root)
         .env("AUDIT_SPOOL_DIR", root.join("spool"))
+        .env("AUDIT_STATE_DIR", root.join("state"))
         .envs(settings.iter().copied())
         .spawn()
         .unwrap();
@@ -82,6 +84,13 @@ fn reply(msg: &Value, text: &str) -> Value {
     answer
 }
 
+fn started(socket: &Socket, msg: &Value) {
+    assert_eq!(msg["notify_start"], true);
+    socket
+        .send_msg(&json!({"type":"infer_started","request_id":msg["request_id"]}))
+        .unwrap();
+}
+
 impl Harness {
     fn start(settings: &[(&str, &str)]) -> Self {
         let path = root();
@@ -91,6 +100,7 @@ impl Harness {
         storage.set_nonblocking(true).unwrap();
         let (child, management, ready) = launch(&path, settings);
         assert_eq!(ready["ok"], true);
+        assert_eq!(ready["list_version"], 1);
         Self {
             path,
             child,
@@ -114,6 +124,7 @@ impl Harness {
         let mut logs = String::new();
         io::Read::read_to_string(&mut self.child.stderr.take().unwrap(), &mut logs).unwrap();
         assert!(!logs.contains("test-only prompt"));
+        assert!(!logs.contains("private prompt"));
         assert!(!logs.contains("door is closed"));
     }
 
@@ -124,7 +135,46 @@ impl Harness {
             .collect()
     }
 
-    fn register(&self, source: &str, session: u64, id: u64) -> Value {
+    fn image_fds(&self) -> Vec<u64> {
+        let mut inodes = Vec::new();
+        for entry in fs::read_dir(format!("/proc/{}/fd", self.child.id())).unwrap() {
+            let path = entry.unwrap().path();
+            if fs::read_link(&path)
+                .is_ok_and(|link| link.to_string_lossy().starts_with("/memfd:vg:"))
+            {
+                inodes.push(fs::metadata(&path).unwrap().ino());
+            }
+        }
+        inodes.sort_unstable();
+        inodes
+    }
+
+    fn command(&self, audit: Value) -> Value {
+        let request = json!({"type":"audit_command","management_id":gate_ipc::monotonic_ns().to_string(),"audit":audit});
+        self.management.send_msg(&request).unwrap();
+        let msg = self.management.recv().unwrap().msg;
+        assert!(matches_response(&request, &msg));
+        assert!(
+            msg["audits"]
+                .as_array()
+                .is_none_or(|items| items.iter().all(|item| item.get("prompt").is_none()))
+        );
+        msg
+    }
+
+    fn apply(&self, audit: Value) -> Value {
+        let msg = self.command(audit);
+        assert_eq!(msg["ok"], true, "{msg}");
+        msg
+    }
+
+    fn clear(&self) -> u64 {
+        let msg = self.apply(json!({"op":"audit_queue_clear"}));
+        assert!(msg.get("list_version").is_none() && msg.get("audits").is_none());
+        msg["cleared_frames"].as_u64().unwrap()
+    }
+
+    fn send_frame(&self, source: &str, session: u64, id: u64) -> (Socket, Value) {
         let msg = json!({"type":"enqueue","source_id":source,"session_id":session.to_string(),
             "frame_id":id,"pts_ns":id*100,"original":image(16,8,50),"inference":image(16,8,48)});
         let original = Buffer::new(&msg, Role::Original, &[id as u8; 400]).unwrap();
@@ -132,6 +182,11 @@ impl Harness {
         let socket = Socket::connect(self.path.join("in")).unwrap();
         socket.set_read_timeout(Some(LIMIT)).unwrap();
         socket.send(&msg, &[&original, &small]).unwrap();
+        (socket, msg)
+    }
+
+    fn register(&self, source: &str, session: u64, id: u64) -> Value {
+        let (socket, msg) = self.send_frame(source, session, id);
         let ack = socket.recv().unwrap().msg;
         assert!(matches_response(&msg, &ack));
         ack
@@ -144,21 +199,37 @@ impl Harness {
     }
 
     fn infer(&self, ack: &Value) -> (Socket, Value) {
+        self.infer_for(ack, 1, "test-only prompt")
+    }
+
+    fn infer_for(&self, ack: &Value, call: usize, prompt: &str) -> (Socket, Value) {
         let s = accept(&self.vlm, LIMIT).expect("missing infer");
         let p = s.recv().unwrap();
         let id = ack["frame_id"].as_u64().unwrap();
         assert_eq!(p.msg["type"], "infer");
-        for key in ["source_id", "session_id", "frame_id", "request_id"] {
+        for key in ["source_id", "session_id", "frame_id"] {
             assert_eq!(p.msg[key], ack[key]);
         }
-        assert_eq!(p.msg["prompt"], "test-only prompt");
+        let base = ack["request_id"].as_str().unwrap();
+        let request_id = if call == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}-{call}")
+        };
+        assert_eq!(p.msg["request_id"], request_id);
+        assert_eq!(p.msg["prompt"], prompt);
         assert_eq!(p.msg["pts_ns"], id * 100);
         assert_eq!(p.msg["stride_bytes"], 48);
         assert_eq!(p.buffers[0].bytes(), &[100 + id as u8; 384]);
+        started(&s, &p.msg);
         (s, p.msg)
     }
 
     fn stored(&self, ack: &Value) -> (Socket, Packet) {
+        self.stored_for(ack, "door", 3)
+    }
+
+    fn stored_for(&self, ack: &Value, audit_id: &str, revision: u64) -> (Socket, Packet) {
         let s = accept(&self.storage, LIMIT).expect("missing store");
         let p = s.recv().unwrap();
         let id = ack["frame_id"].as_u64().unwrap();
@@ -166,14 +237,20 @@ impl Harness {
         for key in ["source_id", "session_id", "frame_id", "request_id"] {
             assert_eq!(p.msg[key], ack[key]);
         }
-        assert_eq!(p.msg["audit_id"], "door");
-        assert_eq!(p.msg["revision"], 3);
+        assert_eq!(p.msg["audit_id"], audit_id);
+        assert_eq!(p.msg["revision"], revision);
         assert_eq!(p.msg["status"], "ok");
         assert_eq!(p.msg["pts_ns"], id * 100);
         assert_eq!(p.msg["stride_bytes"], 50);
         assert_eq!(p.buffers[0].bytes(), &[id as u8; 400]);
         assert!(p.msg.get("prompt").is_none());
         (s, p)
+    }
+
+    fn finish(&self, (socket, msg): (Socket, Value), audit_id: &str, revision: u64) {
+        socket.send_msg(&reply(&msg, VALID)).unwrap();
+        let (socket, packet) = self.stored_for(&msg, audit_id, revision);
+        socket.send_msg(&response(&packet.msg, None)).unwrap();
     }
 }
 
@@ -212,6 +289,45 @@ fn memory_and_disk_keep_fifo_while_newest_is_rejected() {
         .unwrap();
     second.send_msg(&response(&p.msg, None)).unwrap();
     let _busy = h.infer(&d);
+    h.shutdown();
+}
+
+#[test]
+fn preparation_does_not_shorten_the_http_timeout() {
+    let mut h = Harness::start(&[("VLM_TIMEOUT_SECONDS", "1")]);
+    let ack = h.enqueue(1);
+    let socket = accept(&h.vlm, LIMIT).unwrap();
+    let query = socket.recv().unwrap().msg;
+    assert_eq!(query["request_id"], ack["request_id"]);
+    socket
+        .send_msg(&json!({"type":"infer_started","request_id":"stale"}))
+        .unwrap();
+    // Preparation and HTTP together exceed the old IPC watchdog's 1.5s.
+    // Only time after the matching start notice counts against the HTTP call.
+    thread::sleep(Duration::from_millis(1000));
+    started(&socket, &query);
+    thread::sleep(Duration::from_millis(750));
+    h.finish((socket, query), "door", 3);
+    h.shutdown();
+}
+
+#[test]
+fn full_size_valid_answer_keeps_reason_and_metadata_when_stored() {
+    let mut h = Harness::start(&[]);
+    let id = "\u{1}".repeat(64);
+    h.apply(json!({"op":"audit_delete","audit_id":"door","revision":3}));
+    h.apply(json!({"op":"audit_add","audit_id":id,"prompt":"test-only prompt"}));
+    let ack = h.enqueue(1);
+    let (socket, msg) = h.infer(&ack);
+    let answer = |reason: &str| reply(&msg, &json!({"verdict":"pass","reason":reason}).to_string());
+    let reason = "x".repeat(gate_ipc::MAX_PACKET - answer("").to_string().len());
+    let full = answer(&reason);
+    assert_eq!(full.to_string().len(), gate_ipc::MAX_PACKET);
+    socket.send_msg(&full).unwrap();
+    let (store, packet) = h.stored_for(&ack, &id, 1);
+    assert!(packet.msg.to_string().len() > gate_ipc::MAX_PACKET);
+    assert_eq!(packet.msg["reason"], reason);
+    store.send_msg(&response(&packet.msg, None)).unwrap();
     h.shutdown();
 }
 
@@ -297,6 +413,7 @@ fn restart_removes_only_spooled_records() {
     let _busy = h.infer(&h.enqueue(1));
     h.enqueue(2);
     h.enqueue(3);
+    h.apply(json!({"op":"audit_delete","audit_id":"door","revision":3}));
     h.child.kill().unwrap();
     h.child.wait().unwrap();
     let files = h.spool();
@@ -311,9 +428,12 @@ fn restart_removes_only_spooled_records() {
     h.child = child;
     h.management = management;
     assert_eq!(ack["ok"], true);
+    assert_eq!(ack["list_version"], 2);
     assert_eq!(h.spool(), vec![foreign]);
     assert_eq!(fs::read(stored).unwrap(), b"keep");
-    let _busy = h.infer(&h.enqueue(4));
+    assert_eq!(h.register("front", 7, 4)["error"], "no_prompts");
+    h.apply(json!({"op":"audit_add","audit_id":"door","prompt":"private prompt"}));
+    h.finish(h.infer_for(&h.enqueue(5), 1, "private prompt"), "door", 4);
     assert!(accept(&h.storage, QUIET).is_none());
     h.shutdown();
 }
@@ -321,6 +441,8 @@ fn restart_removes_only_spooled_records() {
 #[test]
 fn bad_configuration_cannot_start_audit() {
     let path = root();
+    let state = path.join("state");
+    let nested = path.join("spool/subdir");
     for settings in [
         vec![("AUDIT_QUEUE_MAX_ITEMS", "0")],
         vec![("AUDIT_QUEUE_MAX_BYTES", "-1")],
@@ -329,6 +451,9 @@ fn bad_configuration_cannot_start_audit() {
             ("AUDIT_QUEUE_MAX_BYTES", "1"),
         ],
         vec![("VLM_TIMEOUT_SECONDS", "zero")],
+        vec![("AUDIT_STATE_DIR", "")],
+        vec![("AUDIT_STATE_DIR", nested.to_str().unwrap())],
+        vec![("AUDIT_STORAGE_DIR", state.to_str().unwrap())],
         vec![],
     ] {
         if settings.is_empty() {
@@ -341,6 +466,22 @@ fn bad_configuration_cannot_start_audit() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("test-only prompt"));
     }
     fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn save_failure_leaves_list_and_frame_registration_unchanged() {
+    let mut h = Harness::start(&[]);
+    fs::write(h.path.join("state"), b"cannot create a directory").unwrap();
+    let rejected = h.command(
+        json!({"op":"audit_update","audit_id":"door","revision":3,"prompt":"private prompt"}),
+    );
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"], "state_write_failed");
+    let list = h.apply(json!({"op":"audit_list"}));
+    assert_eq!(list["list_version"], 1);
+    assert_eq!(list["audits"], json!([{"audit_id":"door","revision":3}]));
+    h.finish(h.infer(&h.enqueue(1)), "door", 3);
+    h.shutdown();
 }
 
 #[test]
@@ -373,6 +514,7 @@ fn slow_storage_is_bounded_until_a_matching_ack_releases_capacity() {
 #[test]
 fn shutdown_finishes_in_flight_work_without_starting_another_inference() {
     let mut h = Harness::start(&[("AUDIT_QUEUE_MEMORY_BYTES", "1")]);
+    h.apply(json!({"op":"audit_add","audit_id":"B","prompt":"private prompt"}));
     let ack = h.enqueue(1);
     let (s, m) = h.infer(&ack);
     h.enqueue(2);
@@ -389,4 +531,201 @@ fn shutdown_finishes_in_flight_work_without_starting_another_inference() {
     assert!(h.child.wait().unwrap().success());
     assert!(h.spool().is_empty());
     assert!(accept(&h.vlm, QUIET).is_none());
+}
+
+#[test]
+fn all_calls_use_snapshot_from_registration_across_memory_disk_and_empty_catalog() {
+    let mut h = Harness::start(&[("AUDIT_QUEUE_MEMORY_BYTES", "1800")]);
+    let b = "private prompt B";
+    let changed = "private prompt 문이 닫혀 있니?";
+    let list = h.apply(json!({"op":"audit_add","audit_id":"B","prompt":b}));
+    assert_eq!(list["list_version"], 2);
+    assert_eq!(
+        list["audits"],
+        json!([{"audit_id":"door","revision":3},{"audit_id":"B","revision":1}])
+    );
+    let a = h.enqueue(101);
+    let active = h.infer(&a);
+    let memory = h.enqueue(102);
+    assert_eq!(a["list_version"], 2);
+    assert_eq!(memory["list_version"], 2);
+    assert!(h.spool().is_empty());
+    h.apply(json!({"op":"audit_update","audit_id":"door","revision":3,"prompt":changed}));
+    h.apply(json!({"op":"audit_reorder","list_version":3,"order":["B","door"]}));
+    let disk = h.enqueue(103);
+    assert_eq!(disk["list_version"], 4);
+    assert_eq!(h.spool().len(), 1);
+    h.apply(json!({"op":"audit_delete","audit_id":"door","revision":4}));
+    let list = h.apply(json!({"op":"audit_delete","audit_id":"B","revision":1}));
+    assert_eq!(list["audits"], json!([]));
+    let rejected = h.register("front", 7, 104);
+    assert_eq!(rejected["error"], "no_prompts");
+    assert!(rejected.get("list_version").is_none());
+    assert!(accept(&h.vlm, QUIET).is_none());
+
+    h.finish(active, "door", 3);
+    h.finish(h.infer_for(&a, 2, b), "B", 1);
+    h.finish(h.infer(&memory), "door", 3);
+    h.finish(h.infer_for(&memory, 2, b), "B", 1);
+    h.finish(h.infer_for(&disk, 1, b), "B", 1);
+    assert!(h.spool().is_empty());
+    h.finish(h.infer_for(&disk, 2, changed), "door", 4);
+    assert!(accept(&h.vlm, QUIET).is_none());
+    h.apply(json!({"op":"audit_add","audit_id":"door","prompt":changed}));
+    let resumed = h.enqueue(105);
+    assert_eq!(resumed["list_version"], 7);
+    h.finish(h.infer_for(&resumed, 1, changed), "door", 5);
+    h.shutdown();
+}
+
+#[test]
+fn clear_detaches_only_waiting_frames_and_keeps_the_active_fd_pair() {
+    let mut h = Harness::start(&[
+        ("AUDIT_QUEUE_MAX_ITEMS", "2"),
+        ("AUDIT_QUEUE_MAX_BYTES", "3600"),
+        ("AUDIT_QUEUE_MEMORY_BYTES", "1800"),
+    ]);
+    let b = "private prompt B";
+    let c = "private prompt C";
+    h.apply(json!({"op":"audit_add","audit_id":"B","prompt":b}));
+    let before = h.apply(json!({"op":"audit_add","audit_id":"C","prompt":c}));
+    let a = h.enqueue(101);
+    let (first, query) = h.infer(&a);
+    let active = h.image_fds();
+    assert_eq!(active.len(), 2);
+    first.send_msg(&reply(&query, VALID)).unwrap();
+    let (store, handed_off) = h.stored(&a);
+    let second = h.infer_for(&a, 2, b);
+    assert_eq!(h.image_fds(), active);
+    h.enqueue(102);
+    assert!(h.spool().is_empty());
+    h.enqueue(103);
+    assert_eq!(h.spool().len(), 1);
+    assert_eq!(h.image_fds().len(), 4);
+    assert_eq!(h.register("front", 7, 104)["error"], "queue_full");
+    // A startup sweep would mistakenly remove this unqueued, matching name.
+    let other = h.path.join("spool/gate-audit-req-100-100.pending");
+    fs::write(&other, b"keep").unwrap();
+    assert_eq!(h.clear(), 2);
+    assert_eq!(h.image_fds(), active);
+    assert_eq!(h.spool(), vec![other.clone()]);
+    assert_eq!(fs::read(&other).unwrap(), b"keep");
+    assert_eq!(h.clear(), 0);
+    assert_eq!(h.clear(), 0);
+    let after = h.apply(json!({"op":"audit_list"}));
+    for key in ["list_version", "audits"] {
+        assert_eq!(after[key], before[key]);
+    }
+    assert!(accept(&h.vlm, QUIET).is_none());
+    assert!(accept(&h.storage, QUIET).is_none());
+    let d = h.enqueue(104);
+    assert_eq!(h.spool(), vec![other]);
+    store.send_msg(&response(&handed_off.msg, None)).unwrap();
+    h.finish(second, "B", 1);
+    h.finish(h.infer_for(&a, 3, c), "C", 1);
+    h.finish(h.infer(&d), "door", 3);
+    h.finish(h.infer_for(&d, 2, b), "B", 1);
+    h.finish(h.infer_for(&d, 3, c), "C", 1);
+    assert!(accept(&h.vlm, QUIET).is_none());
+    assert!(h.image_fds().is_empty());
+    h.shutdown();
+}
+
+#[test]
+fn failed_unlink_counts_all_detached_frames_and_releases_all_reservations() {
+    let mut h = Harness::start(&[
+        ("AUDIT_QUEUE_MAX_ITEMS", "2"),
+        ("AUDIT_QUEUE_MAX_BYTES", "3000"),
+        ("AUDIT_QUEUE_MEMORY_BYTES", "1"),
+    ]);
+    let active = h.infer(&h.enqueue(1));
+    h.enqueue(2);
+    let blocked = h.spool().pop().unwrap();
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    h.enqueue(3);
+    let reply = h.command(json!({"op":"audit_queue_clear"}));
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"], "spool_cleanup_failed");
+    assert_eq!(reply["cleared_frames"], 2);
+    assert_eq!(h.spool(), vec![blocked]);
+    assert_eq!(h.clear(), 0);
+    let next = h.enqueue(4);
+    let last = h.enqueue(5);
+    h.finish(active, "door", 3);
+    h.finish(h.infer(&next), "door", 3);
+    h.finish(h.infer(&last), "door", 3);
+    h.shutdown();
+}
+
+#[test]
+fn outstanding_registration_and_clear_remove_each_frame_exactly_once() {
+    let mut h = Harness::start(&[("AUDIT_QUEUE_MAX_ITEMS", "1")]);
+    let active = h.infer(&h.enqueue(1));
+    for id in 2..10 {
+        let (socket, msg) = h.send_frame("front", 7, id);
+        let cleared = h.clear();
+        let ack = socket.recv().unwrap().msg;
+        assert!(matches_response(&msg, &ack) && ack["ok"] == true);
+        assert_eq!(cleared + h.clear(), 1);
+    }
+    h.finish(active, "door", 3);
+    assert!(accept(&h.vlm, QUIET).is_none());
+    h.shutdown();
+}
+
+#[test]
+fn prompt_timeout_stale_reply_bad_json_and_failed_store_do_not_skip_remaining_calls() {
+    let mut h = Harness::start(&[("VLM_TIMEOUT_SECONDS", "1")]);
+    for id in ["B", "C", "D"] {
+        h.apply(json!({"op":"audit_add","audit_id":id,"prompt":id}));
+    }
+    let ack = h.enqueue(1);
+    let (first, m) = h.infer(&ack);
+    first.send_msg(&reply(&m, VALID)).unwrap();
+    let (store, sent) = h.stored(&ack);
+    store
+        .send_msg(&response(&sent.msg, Some("write_error")))
+        .unwrap();
+    let (late, old) = h.infer_for(&ack, 2, "B");
+    let (third, current) = h.infer_for(&ack, 3, "C");
+    let _ = late.send_msg(&reply(&old, VALID));
+    third.send_msg(&reply(&old, VALID)).unwrap();
+    third.send_msg(&reply(&current, "bad json")).unwrap();
+    h.finish(h.infer_for(&ack, 4, "D"), "D", 1);
+    assert!(accept(&h.storage, QUIET).is_none());
+    assert!(accept(&h.vlm, QUIET).is_none());
+    h.shutdown();
+}
+
+#[test]
+fn registration_charges_all_encoded_prompts_or_rejects_the_whole_frame() {
+    let mut h = Harness::start(&[("AUDIT_QUEUE_MAX_BYTES", "1800")]);
+    h.apply(json!({"op":"audit_add","audit_id":"B","prompt":"한글".repeat(200)}));
+    assert_eq!(h.register("front", 7, 1)["error"], "queue_full");
+    assert_eq!(h.clear(), 0);
+    h.apply(json!({"op":"audit_delete","audit_id":"B","revision":1}));
+    h.finish(h.infer(&h.enqueue(2)), "door", 3);
+    h.shutdown();
+}
+
+#[test]
+fn damaged_but_parseable_disk_prompt_is_rejected_before_inference() {
+    let mut h = Harness::start(&[("AUDIT_QUEUE_MEMORY_BYTES", "1")]);
+    let active = h.infer(&h.enqueue(1));
+    h.enqueue(2);
+    let file = h.spool().pop().unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    let prompt = b"test-only prompt";
+    let start = bytes
+        .windows(prompt.len())
+        .position(|s| s == prompt)
+        .unwrap();
+    bytes[start] = b'z';
+    fs::write(file, bytes).unwrap();
+    let next = h.enqueue(3);
+    h.finish(active, "door", 3);
+    h.finish(h.infer(&next), "door", 3);
+    assert!(h.spool().is_empty());
+    h.shutdown();
 }

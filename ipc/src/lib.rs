@@ -1,11 +1,15 @@
 //! Linux v1 packet transport. See docs/ipc.md for the wire format.
+mod audit;
 mod buffer;
 mod contract;
 mod socket;
 
+pub use audit::{
+    AuditCommand, AuditInfo, AuditList, MAX_AUDITS, MAX_CONTROL_LINE, MAX_PROMPT_BYTES,
+};
 pub use buffer::{Buffer, Role, image};
 pub use contract::{matches_response, response};
-pub use socket::{Listener, MAX_PACKET, Packet, Socket};
+pub use socket::{Listener, MAX_PACKET, MAX_STORE_PACKET, Packet, Socket};
 
 use std::io;
 

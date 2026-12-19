@@ -12,6 +12,7 @@
 | --- | --- | --- |
 | `gate-supervisor` ↔ 이 노드 | `configure`, `shutdown` 수신, `ready`, `stopped` 송신 | 호출 설정을 확인한 후 준비 상태를 알리고 종료 지시를 처리한다. |
 | `gate-audit` → 이 노드 | `infer` | 블러 전 판정용 이미지 한 장, 해당 프롬프트와 요청별 응답 제한 시간 |
+| 이 노드 → `gate-audit` | `infer_started` | `notify_start: true`로 요청하면 이미지 인코딩 후 HTTP 호출 직전에 요청 ID 통지 |
 | 이 노드 → 로컬 VLM | HTTP POST | 선택한 경로에 설정한 모델 ID, 프롬프트와 이미지 데이터 URL 전달 |
 | 이 노드 → `gate-audit` | `infer_result` | 같은 요청 ID에 대해 추출한 답변 문자열 또는 오류를 한 번 반환 |
 

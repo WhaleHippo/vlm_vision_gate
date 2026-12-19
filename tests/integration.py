@@ -13,6 +13,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -72,6 +73,8 @@ class Model(http.server.BaseHTTPRequestHandler):
         try:
             self.server.calls += 1
             index = self.server.calls
+            if hasattr(self.server, "observe"):
+                self.server.observe(parts[0]["text"], data)
             if index == 1:
                 assert self.server.release.wait(15)
             answer = json.dumps({"verdict": "unknown", "reason": f"sample-{index}"})
@@ -299,15 +302,20 @@ def exercise(process, work, ports, server, stage):
         wait(lambda: len(children(process, "gate-stream")) == 1)
         assert command(b, "update", fps=12)["ok"]
         assert command(b, "start", "second", long_edge_px=320)["ok"]
-        tunnel = stack.enter_context(socket.socket(socket.AF_UNIX))
-        tunnel.connect(str(work / "tunnel"))
-        tunnel.sendall(b"1")
+        # Emulate sshd with closed stdin (-n) and a live session output pipe.
+        tunnel = stack.enter_context(subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import runpy, sys; runpy.run_path(sys.argv[1])['main'](sys.argv[2])",
+             ROOT / "deploy/stream-tunnel", work / "tunnel"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE))
         time.sleep(0.15)
+        assert tunnel.poll() is None
         b.close()
         time.sleep(0.25)
         assert len(children(process, "gate-stream")) == 2
         c = stack.enter_context(connect(control))
-        tunnel.close()
+        tunnel.stdout.close()
+        assert tunnel.wait(timeout=2) == 0
         wait(lambda: not children(process, "gate-stream"))
         assert command(c, "start", long_edge_px=320)["ok"]
         remaining = stack.enter_context(contextlib.closing(Player(rtsp)))
@@ -346,7 +354,8 @@ def run(args, work):
             GATE_CONTROL_ADDR=f"{HOST}:{ports[0]}", GATE_RTSP_ADDR=f"{HOST}:{ports[1]}",
             GATE_RESULT_ADDR=f"{HOST}:{ports[2]}", GATE_TEST_STORAGE_DIR=str(storage),
             GATE_PUBLISH_USER="publisher", GATE_PUBLISH_PASSWORD=secrets.token_hex(16),
-            AUDIT_SPOOL_DIR=str(work / "spool"), AUDIT_SOURCE_ID="clip",
+            AUDIT_SPOOL_DIR=str(work / "spool"), AUDIT_STATE_DIR=str(work / "state"),
+            AUDIT_SOURCE_ID="clip",
             AUDIT_QUEUE_MAX_ITEMS="16", AUDIT_QUEUE_MAX_BYTES="134217728",
             AUDIT_QUEUE_MEMORY_BYTES="1", VLM_TIMEOUT_SECONDS="30",
             VLM_MODEL_ID="test", VLM_BASE_URL=f"http://{HOST}:{server.server_port}/v1",

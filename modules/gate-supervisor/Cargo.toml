@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 gate-ipc.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

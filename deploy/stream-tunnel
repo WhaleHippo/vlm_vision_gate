@@ -1,21 +1,19 @@
 #!/usr/bin/python3
 """Host-side sshd ForceCommand for one dedicated forwarding session."""
-import os
 import select
 import socket
 
 
-def main():
+def main(path="/run/vision-tunnel/register.sock"):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as session:
-        session.connect("/run/vision-tunnel/register.sock")
-        while True:
-            readable, _, _ = select.select([0, session], [], [])
-            if session in readable:
-                return
-            data = os.read(0, 128)
-            if not data or data.strip(b"1\n"):
-                return
-            session.sendall(b"1")
+        session.connect(path)
+        # ssh -n closes stdin even while SSH is healthy. The server keeps
+        # reading our stdout until the session ends, including ClientAlive
+        # timeout. poll reports a closed pipe/socket without writing to it.
+        events = select.poll()
+        events.register(1, 0)
+        events.register(session, select.POLLIN)
+        events.poll()
 
 
 if __name__ == "__main__":

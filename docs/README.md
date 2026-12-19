@@ -14,7 +14,8 @@
 | SSH 제어·재생 포워딩, 입력별 시작·변경·중지 명령, 얼굴 블러와 MediaMTX를 통한 H.264 송출 | [입력과 요청 기반 스트리밍](streaming.md) |
 | 여러 입력 중 기동 시 한 소스만 검사하도록 지정하는 방법 | [판정 소스 지정](d315aop.md#판정-소스-지정) |
 | VLM 응답 대기 중 새 후보를 비교하고 유사한 프레임을 걸러내는 방법 | [판정 전처리와 프레임 선별](preprocessing.md) |
-| VLM 입력 크기, YAML 프롬프트, 판정 큐와 로컬 VLM의 OpenAI 호환 API | [Audit 프롬프트와 판정](audit.md) |
+| TCP 8555에서 프롬프트 조회·편집·정렬, 대기 큐 비우기 | [판정 관리 명령](streaming.md#판정-관리-명령) |
+| VLM 입력 크기, 프롬프트 목록, 판정 큐와 로컬 VLM의 OpenAI 호환 API | [Audit 프롬프트와 판정](audit.md) |
 | 로컬 vLLM 서버 주소와 모델 ID를 환경변수로 지정하는 방법 | [VLM 접속 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id) |
 | Chat Completions 기본값과 Responses 선택 예시 | [VLM 호출 방식 선택](d315aop.md#vlm-호출-방식-선택) |
 | `VLM_API_KEY`로 로컬 VLM 호출에 Bearer 인증을 적용하는 방법 | [VLM API 인증](d315aop.md#vlm-api-인증) |

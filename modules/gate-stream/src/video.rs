@@ -15,7 +15,12 @@ pub fn output((w, h): Size, limit: u32) -> Result<Size, &'static str> {
         (rounded as u32 * 2).max(2).min(v & !1)
     };
     let out = (scale(w), scale(h));
-    if edge < 2 || out.0 == 0 || out.1 == 0 || out.0.saturating_mul(out.1) > 4096 * 2160 {
+    if edge < 2
+        || out.0 == 0
+        || out.1 == 0
+        || out.0.max(out.1) > 16_384
+        || out.0.saturating_mul(out.1) > 4096 * 2160
+    {
         return Err("unsupported_resolution");
     }
     Ok(out)
@@ -61,7 +66,8 @@ pub fn resize(frame: &Packet, (iw, ih): Size, (w, h): Size) -> RgbImage {
 pub fn encoder(
     settings: &Settings,
     (width, height): Size,
-) -> Result<(Encoder, AvccConfig), &'static str> {
+    bitrate_kbps: u32,
+) -> Result<Encoder, &'static str> {
     let mut cfg = Config::new(width, height);
     cfg.profile = Profile::ConstrainedBaseline;
     cfg.annexb = false;
@@ -71,15 +77,15 @@ pub fn encoder(
     cfg.preset = Preset::FastScreen;
     cfg.fps_num = settings.fps;
     cfg.fixed_frame_rate = false;
-    cfg.rate_control = RateControl::Abr {
-        bitrate_kbps: settings.bitrate_bps.div_ceil(1000),
-    };
-    let encoder = Encoder::new(cfg).map_err(|_| "encoder_config")?;
-    let record = encoder
+    cfg.rate_control = RateControl::Abr { bitrate_kbps };
+    Encoder::new(cfg).map_err(|_| "encoder_config")
+}
+
+pub fn config_record(encoder: &Encoder) -> Result<AvccConfig, &'static str> {
+    encoder
         .config_record()
         .and_then(|d| AvccConfig::parse(&d))
-        .map_err(|_| "encoder_config")?;
-    Ok((encoder, record))
+        .map_err(|_| "encoder_config")
 }
 
 pub fn encode(
@@ -135,5 +141,9 @@ mod tests {
         assert_eq!(output((1920, 1080), 640), Ok((640, 360)));
         assert_eq!(output((639, 479), 640), Ok((638, 478)));
         assert!(output((2, 1), 640).is_err());
+        assert_eq!(output((4096, 2160), 4096), Ok((4096, 2160)));
+        assert!(output((4096, 2162), 4096).is_err());
+        assert!(output((16_386, 32), 16_386).is_err());
+        assert_eq!(output((640, 480), u32::MAX), Ok((640, 480)));
     }
 }
