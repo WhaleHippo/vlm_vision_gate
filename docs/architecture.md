@@ -20,12 +20,12 @@ sequenceDiagram
     C->>G: SSH 18555 → 8555 · start
     G->>P: 제어 연결 ID와 채널별 설정
     P->>S: 채널 시작
-    S->>M: RTSP 게시
+    S->>M: H.264 영상 게시 · RTSP over TCP
     S-->>P: 게시 준비 완료
     P-->>G: 적용값과 경로
     G-->>C: 시작 성공
     R->>M: SSH 18554 → 8554 · RTSP 재생 요청
-    M-->>R: TCP 영상
+    M-->>R: H.264 영상 · RTSP over TCP
     opt 설정 변경
         B->>G: 같은 채널 update
         G->>P: 변경값 전달
@@ -58,7 +58,7 @@ flowchart TB
     C["카메라 · 로컬 동영상 파일<br/>네트워크 영상 스트림"] --> I
     subgraph box["단일 컨테이너"]
         I["gate-ingest<br/>디코딩 · 프레임 분기"]
-        I -->|"요청 채널별 송출 큐"| S["gate-stream<br/>블러 · 인코딩"]
+        I -->|"요청 채널별 송출 큐"| S["gate-stream<br/>블러 · H.264 인코딩"]
         S -->|"입력과 요청 중 낮은 FPS"| M["MediaMTX"]
         S <-->|"채널당 최대 10 FPS"| Y["gate-yunet<br/>CPU 얼굴 검출"]
         I -->|"지정 소스의 후보 큐<br/>0.5~1.0초마다 한 장"| F["gate-filter<br/>품질 검사 · 유사 프레임 제외"]
@@ -140,7 +140,7 @@ sequenceDiagram
             S->>Y: 중계용 검출 요청
             Y-->>S: 얼굴 좌표 또는 상태
         end
-        S->>S: 유효한 좌표로 블러 후 MediaMTX에 게시
+        S->>S: 얼굴 처리 후 H.264 인코딩 · MediaMTX 게시
     and 지정한 판정 소스 한 개
         I-)F: 0.5~1.0초마다 선별 전 후보 전달
         F->>F: 품질 검사와 최근 등록본 비교
