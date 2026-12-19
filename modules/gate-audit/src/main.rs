@@ -4,9 +4,10 @@ mod queue;
 mod spool;
 mod worker;
 
+use catalog::Catalog;
 use config::Config;
-use gate_ipc::{Listener, Socket, response};
-use serde_json::Value;
+use gate_ipc::{AuditCommand, Listener, Socket, response};
+use serde_json::{Value, json};
 use std::{
     io,
     sync::OnceLock,
@@ -14,16 +15,43 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn manage(msg: &Value, catalog: &mut Catalog, queue: &mut queue::Queue) -> io::Result<Value> {
+    let command = serde_json::from_value(msg["audit"].clone())?;
+    if let AuditCommand::QueueClear {} = command {
+        let (count, error) = queue.clear();
+        let mut reply = response(msg, error);
+        reply["cleared_frames"] = json!(count);
+        return Ok(reply);
+    }
+    Ok(match catalog.execute(command) {
+        Ok(list) => {
+            let mut reply = response(msg, None);
+            reply["list_version"] = json!(list.list_version);
+            reply["audits"] = json!(list.audits);
+            reply
+        }
+        Err(code) => response(msg, Some(code)),
+    })
+}
+
 fn serve(
     management: &Socket,
     listener: Listener,
     config: &Config,
+    catalog: &mut Catalog,
     queue: &mut queue::Queue,
+    worker: &thread::ScopedJoinHandle<'_, ()>,
 ) -> io::Result<Value> {
     let mut client: Option<Socket> = None;
     loop {
+        if worker.is_finished() {
+            return Err(io::Error::other("audit worker exited"));
+        }
         match management.recv() {
             Ok(p) if p.msg["type"] == "shutdown" => return Ok(response(&p.msg, None)),
+            Ok(p) if p.msg["type"] == "audit_command" => {
+                management.send_msg(&manage(&p.msg, catalog, queue)?)?;
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             _ => return Err(io::ErrorKind::UnexpectedEof.into()),
         }
@@ -40,7 +68,7 @@ fn serve(
         if let Some(socket) = &client {
             match socket.recv() {
                 Ok(p) if p.msg["type"] == "enqueue" => {
-                    let ack = queue.register(p, config);
+                    let ack = queue.register(p, config, catalog.snapshot());
                     // Loss of the acknowledgement does not undo registration.
                     if socket.send_msg(&ack).is_err() {
                         eprintln!("gate-audit request={} ack_failed", ack["request_id"]);
@@ -64,11 +92,11 @@ fn serve(
     }
 }
 
-fn prepare(msg: &Value) -> io::Result<(Config, Listener)> {
-    let config = Config::read(serde_json::from_value(msg.clone())?)?;
+fn prepare(msg: &Value) -> io::Result<(Config, Catalog, Listener)> {
+    let (config, catalog) = Config::read(serde_json::from_value(msg.clone())?)?;
     let listener = Listener::bind(&config.routes.listen)?;
     listener.set_nonblocking(true)?;
-    Ok((config, listener))
+    Ok((config, catalog, listener))
 }
 
 fn main() -> io::Result<()> {
@@ -88,16 +116,25 @@ fn main() -> io::Result<()> {
         }
         return management.send_msg(&response(&stop, None));
     }
-    let (config, listener) = prepare(&msg).inspect_err(|_| {
+    let (config, mut catalog, listener) = prepare(&msg).inspect_err(|_| {
         let _ = management.send_msg(&response(&msg, Some("invalid_config")));
     })?;
     let (mut queue, jobs) = queue::channel();
     let stop = OnceLock::new();
     management.set_nonblocking(true)?;
-    management.send_msg(&response(&msg, None))?;
+    let mut ready = response(&msg, None);
+    ready["list_version"] = json!(catalog.version());
+    management.send_msg(&ready)?;
     let stopped = thread::scope(|scope| {
-        scope.spawn(|| worker::run(&config, jobs, &stop));
-        let result = serve(&management, listener, &config, &mut queue);
+        let worker = scope.spawn(|| worker::run(&config, jobs, &stop));
+        let result = serve(
+            &management,
+            listener,
+            &config,
+            &mut catalog,
+            &mut queue,
+            &worker,
+        );
         let _ = stop.set(Instant::now());
         drop(queue);
         result

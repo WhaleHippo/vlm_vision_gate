@@ -1,11 +1,10 @@
+use crate::catalog::Catalog;
 use gate_ipc::MAX_PACKET;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::{
-    env,
-    fs::File,
-    io::{self, Read},
-    path::PathBuf,
+    env, io,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -27,7 +26,6 @@ pub struct Script {
 
 pub struct Config {
     pub routes: Routes,
-    pub script: Script,
     pub max_items: usize,
     pub max_bytes: usize,
     pub memory_bytes: usize,
@@ -99,8 +97,61 @@ pub fn prepare_spool() -> io::Result<PathBuf> {
     Ok(spool)
 }
 
+// The state directory may be created on the first successful mutation.
+// Resolve existing ancestors too, so a symlink cannot hide the spool.
+fn resolved(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    for parent in absolute.ancestors() {
+        match parent.canonicalize() {
+            Ok(dir) => {
+                let rest = absolute.strip_prefix(parent).unwrap();
+                if rest
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                {
+                    break;
+                }
+                return Ok(dir.join(rest));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(invalid_at("AUDIT_STATE_DIR unresolved path"))
+}
+
+fn state_dir(spool: &Path) -> io::Result<PathBuf> {
+    let state = PathBuf::from(
+        env::var_os("AUDIT_STATE_DIR").unwrap_or_else(|| "/var/lib/vision-gate/config".into()),
+    );
+    if state.as_os_str().is_empty() {
+        return Err(invalid_at("AUDIT_STATE_DIR empty"));
+    }
+    let state = resolved(&state)?;
+    let storage =
+        env::var_os("AUDIT_STORAGE_DIR").unwrap_or_else(|| "/var/lib/vision-gate/audit".into());
+    for path in [
+        Some(spool.as_os_str().to_owned()),
+        Some(storage),
+        env::var_os("GATE_TEST_STORAGE_DIR"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        // An unavailable archive must not prevent independent inference.
+        // The spool has already been prepared and checked at this point.
+        let Ok(path) = resolved(Path::new(&path)) else {
+            continue;
+        };
+        if path.starts_with(&state) || state.starts_with(&path) {
+            return Err(invalid_at("AUDIT_STATE_DIR overlaps queue or storage"));
+        }
+    }
+    Ok(state)
+}
+
 impl Config {
-    pub fn read(routes: Routes) -> io::Result<Self> {
+    pub fn read(routes: Routes) -> io::Result<(Self, Catalog)> {
         if routes.source_id.trim().is_empty()
             || routes.source_id.len() > 64
             || routes.vlm_socket.as_os_str().is_empty()
@@ -112,14 +163,7 @@ impl Config {
         let config_dir = PathBuf::from(
             env::var_os("GATE_CONFIG_DIR").unwrap_or_else(|| "/etc/vision-gate".into()),
         );
-        let mut bytes = Vec::new();
-        File::open(config_dir.join("audit.yaml"))
-            .and_then(|f| f.take(MAX_PACKET as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|e| invalid_at(format!("audit.yaml read {:?}", e.kind())))?;
-        if bytes.len() > MAX_PACKET {
-            return Err(invalid_at("audit.yaml oversized document"));
-        }
-        let script = parse_yaml(&bytes)?;
+        let catalog = Catalog::load(&config_dir, state_dir(&spool)?)?;
         let max_items = number("AUDIT_QUEUE_MAX_ITEMS", 1024)?;
         let max_bytes = number("AUDIT_QUEUE_MAX_BYTES", 8 << 30)?;
         let memory_bytes = number("AUDIT_QUEUE_MEMORY_BYTES", max_bytes.min(1 << 30))?;
@@ -132,15 +176,17 @@ impl Config {
         if Instant::now().checked_add(timeout).is_none() {
             return Err(invalid_at("VLM_TIMEOUT_SECONDS overflows deadline"));
         }
-        Ok(Self {
-            routes,
-            script,
-            max_items,
-            max_bytes,
-            memory_bytes,
-            timeout,
-            spool,
-        })
+        Ok((
+            Self {
+                routes,
+                max_items,
+                max_bytes,
+                memory_bytes,
+                timeout,
+                spool,
+            },
+            catalog,
+        ))
     }
 }
 
