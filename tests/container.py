@@ -23,8 +23,8 @@ def docker(*args, env=None):
 
 
 @contextlib.contextmanager
-def instance(image, settings, mounts):
-    options = ["--network", "host"]
+def instance(image, settings, mounts, *, network="host"):
+    options = ["--network", network]
     for key in settings:
         options.extend(["--env", key])
     for source, destination in mounts.items():

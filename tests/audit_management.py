@@ -22,10 +22,20 @@ def issue(client, op, **fields):
     client.sendall(json.dumps(dict(op=op, **fields), ensure_ascii=False).encode() + b"\n")
     with client.makefile("rb") as reply:
         data = json.loads(reply.readline(65536))
-    assert set(data) <= {"ok", "list_version", "audits", "error", "cleared_frames"}
+    assert set(data) <= {"ok", "list_version", "audits", "error", "cleared_frames", "paused"}
     for item in data.get("audits", []):
         assert set(item) == {"audit_id", "revision"}
     return data
+
+
+def admission(client, paused):
+    op = "audit_pause" if paused else "audit_resume"
+    assert issue(client, op) == {"ok": True, "paused": paused}
+
+
+def wait_skipped(cid):
+    count = docker("logs", cid).count(" audit_paused")
+    wait(lambda: docker("logs", cid).count(" audit_paused") > count)
 
 
 def edit(a, b):
@@ -81,12 +91,17 @@ def exercise(cid, server, work, ports, observed):
             wait(lambda: docker("logs", cid).count(" registered") >= 3)
             docker("cp", f"{cid}:{SPOOL}", str(work / "spilled"))
             assert len(list((work / "spilled").glob("*.pending"))) == 2
+            admission(a, True)
             assert issue(b, "audit_queue_clear") == {"ok": True, "cleared_frames": 2}
             assert issue(a, "audit_list")["list_version"] == 4
+            wait_skipped(cid)
+            assert issue(b, "audit_queue_clear") == {"ok": True, "cleared_frames": 0}
             assert before != player.next_frame()
             assert server.calls == 1
             server.release.set()
-            records = [read_pair(reader, work / "records") for _ in range(3)]
+            records = [read_pair(reader, work / "records")]
+            admission(b, False)
+            records.extend(read_pair(reader, work / "records") for _ in range(2))
         assert [r["reason"] for r in records] == ["sample-1", "sample-2", "sample-3"]
         assert [(r["audit_id"], r["revision"]) for r in records] == [
             ("door_closed", 1), ("path", 1), ("door_closed", 2)]
@@ -107,6 +122,111 @@ def exercise(cid, server, work, ports, observed):
     assert ids[0] == records[0]["request_id"] and ids[3] == records[1]["request_id"]
     for key in ids[1:3]:
         assert f'request_id="{key}"' not in logs
+
+
+def exercise_pause(cid, server, work, ports):
+    control, rtsp, result = ports
+    observed = []
+
+    def observe(prompt, image):
+        observed.append((prompt, hashlib.sha256(image).digest()))
+        # Model already blocks the first call. Hold the first resumed frame too.
+        if len(observed) == 7:
+            assert server.release.wait(15)
+
+    def registrations():
+        return re.findall(r'gate-audit source="clip" session="(\d+)" frame=(\d+) '
+                          r'request="([^"]+)" registered', docker("logs", cid))
+
+    def start_feed(client):
+        assert command(client, "start", "feed", long_edge_px=320, fps=10)["ok"]
+
+    server.observe = observe
+    server.calls = 0
+    server.release.clear()
+    docker("start", cid)
+    with wait(lambda: connect(control)) as a, connect(control) as b, \
+            wait(lambda: connect(result)) as tcp, tcp.makefile("rb") as reader:
+        # The RTSP input has no publisher until both prompts are installed.
+        wait(lambda: "gate-ingest source=clip " in docker("logs", cid))
+        for key in ("A", "B"):
+            assert issue(a, "audit_add", audit_id=key, prompt="check " + key)["ok"]
+        for paused in (True, False):
+            admission(a, paused)
+            admission(b, paused)
+        assert issue(a, "audit_list")["list_version"] == 2
+        start_feed(a)
+        wait(lambda: server.calls == 1)
+        assert command(a, "start", long_edge_px=320, fps=10)["ok"]
+        wait(lambda: len(registrations()) == 3)
+        admission(a, True)
+        wait_skipped(cid)
+        first = registrations()
+        assert len(first) == 3
+        docker("cp", f"{cid}:{SPOOL}", str(work / "waiting"))
+        assert [f.name for f in (work / "waiting").iterdir()] == [
+            f"gate-audit-{first[2][2]}.pending"]
+        assert command(b, "update", fps=12)["ok"]
+        with contextlib.closing(Player(rtsp)) as player:
+            player.play()
+            assert player.next_frame() != player.next_frame()
+        assert server.calls == 1 and not any((work / "records").rglob("result.json"))
+        server.release.set()
+        records = [read_pair(reader, work / "records") for _ in range(6)]
+        wait_skipped(cid)
+        assert registrations() == first and server.calls == 6
+        docker("cp", f"{cid}:{SPOOL}", str(work / "drained"))
+        assert not any((work / "drained").iterdir())
+
+        # Resume with one job still waiting. Only the newly admitted job
+        # should use the prompt revision committed during the second pause.
+        server.release.clear()
+        admission(b, False)
+        wait(lambda: len(registrations()) == 5)
+        admission(a, True)
+        change = issue(b, "audit_update", audit_id="A", revision=1, prompt="updated A")
+        assert change["list_version"] == 3
+        wait_skipped(cid)
+        assert len(registrations()) == 5 and server.calls == 7
+        admission(b, False)
+        wait(lambda: len(registrations()) == 6)
+        admission(a, True)
+        assert server.calls == 7
+        server.release.set()
+        records.extend(read_pair(reader, work / "records") for _ in range(6))
+        assert command(a, "stop")["ok"]
+
+        # Restart the upstream publisher without restarting gate-audit.
+        assert command(b, "stop", "feed")["ok"]
+        wait(lambda: "state=disconnected" in docker("logs", cid))
+        start_feed(a)
+        wait(lambda: "frame=1 request=null audit_paused" in docker("logs", cid))
+        assert issue(a, "audit_list") == change
+        assert command(b, "stop", "feed")["ok"]
+    docker("stop", "-t", "15", cid)
+    accepted = registrations()
+    assert len(accepted) == 6 and server.calls == 12 and not server.overlap
+    logs = docker("logs", cid)
+    skipped = re.findall(r'gate-audit source="clip" session="(\d+)" frame=(\d+) '
+                         r'request=null audit_paused', logs)
+    assert len({session for session, _, _ in accepted}) == 1
+    assert len({session for session, _ in skipped}) == 2
+    assert set(skipped).isdisjoint((session, frame) for session, frame, _ in accepted)
+    frames = [int(frame) for _, frame, _ in accepted]
+    assert frames == sorted(set(frames))
+    assert len({digest for _, digest in observed}) == 6
+    assert [prompt for prompt, _ in observed] == ["check A", "check B"] * 5 + ["updated A", "check B"]
+    assert all(prompt not in logs for prompt, _ in observed)
+    assert len(list((work / "records").rglob("result.json"))) == 12
+    for i, (session, frame, request) in enumerate(accepted):
+        assert observed[2 * i][1] == observed[2 * i + 1][1]
+        for j, key in enumerate(("A", "B")):
+            record = records[2 * i + j]
+            assert record["reason"] == f"sample-{2 * i + j + 1}"
+            assert record["session_id"] == session and record["frame_id"] == int(frame)
+            assert record["audit_id"] == key
+            assert record["revision"] == (2 if i == 5 and j == 0 else 1)
+            assert record["request_id"] == (request if j == 0 else request + "-2")
 
 
 def check(image, video, model, work, server):
@@ -153,6 +273,26 @@ def check(image, video, model, work, server):
             assert (state / "audits.yaml").read_bytes() == saved
         docker("stop", "-t", "15", cid)
     print("Audit TCP concurrency, clear, sequential calls, delivery, recreation and write failure passed")
+
+    # Re-ingest the public video via RTSP so we can disconnect and reconnect it.
+    work = work / "pause"
+    work.mkdir()
+    (work / "records").mkdir()
+    (work / "state").mkdir(mode=0o700)
+    (config / "audit.yaml").unlink()
+    (config / "sources.yaml").write_text(json.dumps({"version": 1, "sources": [
+        dict(source_id="feed", kind="video", adapter="file", endpoint="/media/input/clip.mp4"),
+        dict(source_id="clip", kind="camera", adapter="rtsp", endpoint=f"rtsp://{HOST}:{ports[1]}/feed")
+    ]}))
+    with (config / "mediamtx.yml").open("a") as media:
+        media.write("  feed: {}\n")
+    # One 320x180 RGB frame plus its inference copy fits in RAM, two do not.
+    settings["AUDIT_QUEUE_MEMORY_BYTES"] = "524288"
+    mounts = {config: "/etc/vision-gate,readonly", work / "records": ARCHIVE, work / "state": STATE,
+              video.resolve(strict=True): "/media/input/clip.mp4,readonly"}
+    with instance(image, settings, mounts) as cid:
+        exercise_pause(cid, server, work, ports)
+    print("Audit pause, memory/disk drain, resume order, prompt snapshots and reconnect passed")
 
 
 if __name__ == "__main__":
