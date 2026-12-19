@@ -17,7 +17,8 @@ pub struct Routes {
     pub vlm_socket: PathBuf,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Script {
     pub id: String,
     pub revision: u64,
@@ -50,7 +51,7 @@ fn number(key: &'static str, default: usize) -> io::Result<usize> {
     }
 }
 
-fn parse_yaml(bytes: &[u8]) -> io::Result<Script> {
+pub(crate) fn parse_yaml(bytes: &[u8]) -> io::Result<Script> {
     // Parse scalars before extracting strings so YAML integers and booleans
     // cannot be silently coerced. Never log a parser diagnostic with input text.
     let doc: Value = serde_yaml::from_slice(bytes).map_err(|e| {
