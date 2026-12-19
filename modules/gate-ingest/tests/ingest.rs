@@ -44,6 +44,10 @@ impl Drop for Node {
 
 impl Node {
     fn start(adapter: &str, endpoint: &str, audit: bool) -> Self {
+        Self::start_kind("video", adapter, endpoint, audit)
+    }
+
+    fn start_kind(kind: &str, adapter: &str, endpoint: &str, audit: bool) -> Self {
         let (control, peer) = Socket::pair().unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_gate-ingest"))
             .stdin(peer.into_stdio())
@@ -51,10 +55,8 @@ impl Node {
             .unwrap();
         control.set_read_timeout(Some(WAIT)).unwrap();
         control
-            .send_msg(
-                &json!({"type":"configure","source_id":"clip","kind":"video",
-            "adapter":adapter,"endpoint":endpoint,"audit":audit}),
-            )
+            .send_msg(&json!({"type":"configure","source_id":"clip","kind":kind,
+            "adapter":adapter,"endpoint":endpoint,"audit":audit}))
             .unwrap();
         let ready = control.recv().unwrap().msg;
         assert_eq!(ready["type"], "ready");
@@ -73,10 +75,13 @@ impl Node {
     fn subscribe(&self, dir: &Temp, route: &str) -> Socket {
         let path = dir.0.join(route);
         let listener = Listener::bind(&path).unwrap();
-        listener.set_nonblocking(true).unwrap();
         self.control
             .send_msg(&json!({"type":"subscribe","source_id":"clip","route":route,"socket":path}))
             .unwrap();
+        Self::accept(&listener)
+    }
+    fn accept(listener: &Listener) -> Socket {
+        listener.set_nonblocking(true).unwrap();
         let start = Instant::now();
         loop {
             match listener.accept() {
@@ -290,7 +295,7 @@ fn request(socket: &mut BufReader<TcpStream>, method: &str, seq: u32, headers: &
     .unwrap();
 }
 
-fn rtsp_server(listener: TcpListener) {
+fn rtsp_server(listener: TcpListener, always_bye: bool) {
     for (w, h) in [(64, 32), (32, 64)] {
         let mut socket = BufReader::new(listener.accept().unwrap().0);
         socket.get_mut().set_read_timeout(Some(WAIT)).unwrap();
@@ -335,7 +340,7 @@ fn rtsp_server(listener: TcpListener) {
             socket.get_mut().write_all(&pkt).unwrap();
         }
         thread::sleep(Duration::from_millis(100));
-        if w == 32 {
+        if always_bye || w == 32 {
             socket
                 .get_mut()
                 .write_all(&[b'$', 1, 0, 8, 129, 203, 0, 1, 0, 0, 0, 1])
@@ -348,7 +353,7 @@ fn rtsp_server(listener: TcpListener) {
 fn rtsp_fu_a_reconnect_rotated_input_and_normal_bye() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("rtsp://test:secret@{}/clip", server.local_addr().unwrap());
-    let server = thread::spawn(move || rtsp_server(server));
+    let server = thread::spawn(move || rtsp_server(server, false));
     let dir = Temp::new();
     let mut node = Node::start("rtsp", &url, true);
     let audit = node.subscribe(&dir, "audit");
@@ -385,5 +390,65 @@ fn audit_unavailable_at_start_recovers_without_rewind() {
     let audit = node.subscribe(&dir, "audit");
     let candidate = frame(&audit, &session);
     assert!(candidate.msg["frame_id"].as_u64() > active.msg["frame_id"].as_u64());
+    node.stop();
+}
+
+#[test]
+fn rtcp_bye_from_camera_starts_new_session() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("rtsp://{}/camera", server.local_addr().unwrap());
+    let server = thread::spawn(move || rtsp_server(server, true));
+    let dir = Temp::new();
+    let mut node = Node::start_kind("camera", "rtsp", &url, true);
+    let audit = node.subscribe(&dir, "audit");
+    let first = node.state("ready");
+    assert_eq!(frame(&audit, &first).msg["frame_id"], 1);
+    assert_eq!(node.state("disconnected"), first);
+    let second = node.state("ready");
+    assert_ne!(first, second);
+    assert_eq!(frame(&audit, &second).msg["frame_id"], 1);
+    assert_eq!(node.state("disconnected"), second);
+    node.stop();
+    server.join().unwrap();
+}
+
+#[test]
+fn failed_subscriptions_recover_without_command_and_cancel_cleanly() {
+    let dir = Temp::new();
+    let path = clip(&dir, 45);
+    let mut node = Node::start("file", path.to_str().unwrap(), true);
+    let socket = dir.0.join("audit");
+    node.control
+        .send_msg(&json!({"type":"subscribe","route":"audit","source_id":"clip","socket":socket}))
+        .unwrap();
+    let session = node.state("ready");
+    let stream = node.subscribe(&dir, "stream");
+    let first = frame(&stream, &session);
+    // Initial connect failure must not suspend the decoder or require a new command.
+    let listener = Listener::bind(&socket).unwrap();
+    let audit = Node::accept(&listener);
+    assert_eq!(frame(&audit, &session).msg["frame_id"], 1);
+    drop(audit);
+    // Closing the accepted socket breaks the next send on this route alone.
+    let next = Node::accept(&listener);
+    assert!(frame(&next, &session).msg["frame_id"].as_u64().unwrap() > 1);
+    assert!(frame(&stream, &session).msg["frame_id"].as_u64() > first.msg["frame_id"].as_u64());
+    drop(listener);
+    drop(next);
+    thread::sleep(Duration::from_millis(600));
+    node.control
+        .send_msg(&json!({"type":"unsubscribe","route":"audit","source_id":"clip"}))
+        .unwrap();
+    // A later request on the same management socket acts as a barrier.
+    let other = node.subscribe(&dir, "stream");
+    let listener = Listener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for _ in 0..4 {
+        frame(&other, &session);
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     node.stop();
 }

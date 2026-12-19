@@ -19,6 +19,7 @@ pub struct Frame {
 
 #[derive(Default)]
 struct Queue {
+    path: Option<Arc<str>>,
     socket: Option<Socket>,
     subscribed_ns: u64,
     next_sample: Option<u64>,
@@ -48,8 +49,7 @@ pub struct Route {
 }
 
 impl Route {
-    pub fn subscribe(&self, path: &str) -> io::Result<()> {
-        self.unsubscribe();
+    fn connect(path: &str) -> io::Result<Socket> {
         let socket = Socket::connect(path)?;
         socket.set_nonblocking(true)?;
         // Bound the number of SCM_RIGHTS messages held by Linux as well.
@@ -68,16 +68,24 @@ impl Route {
         if result != 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(socket)
+    }
+
+    pub fn subscribe(&self, path: &str) {
         let mut q = self.queue.lock().unwrap();
-        q.socket = Some(socket);
+        q.socket = None;
+        q.reset();
+        q.path = Some(Arc::from(path));
         q.subscribed_ns = monotonic_ns();
-        Ok(())
+        self.wake.notify_one();
     }
 
     pub fn unsubscribe(&self) {
         let mut q = self.queue.lock().unwrap();
+        q.path = None;
         q.socket = None;
         q.reset();
+        self.wake.notify_one();
     }
 
     pub fn new_session(&self) {
@@ -87,6 +95,7 @@ impl Route {
     pub fn close(&self) {
         let mut q = self.queue.lock().unwrap();
         q.closed = true;
+        q.path = None;
         q.socket = None;
         q.reset();
         self.wake.notify_one();
@@ -94,7 +103,7 @@ impl Route {
 
     pub fn wants(&self, arrival_ns: u64, sample_time: u64) -> bool {
         let q = self.queue.lock().unwrap();
-        q.socket.is_some()
+        q.path.is_some()
             && q.subscribed_ns <= arrival_ns
             && q.next_sample.is_none_or(|due| due <= sample_time)
     }
@@ -102,7 +111,7 @@ impl Route {
     pub fn push(&self, frame: &Arc<Frame>, arrival_ns: u64, sample_time: Option<u64>) {
         let mut q = self.queue.lock().unwrap();
         let size = frame.original.bytes().len();
-        if q.socket.is_none() || q.subscribed_ns > arrival_ns || size > MAX_BYTES {
+        if q.path.is_none() || q.subscribed_ns > arrival_ns || size > MAX_BYTES {
             return;
         }
         while q.pending.len() >= MAX_FRAMES || q.bytes + size > MAX_BYTES {
@@ -111,12 +120,49 @@ impl Route {
         q.next_sample = sample_time.map(|t| t.saturating_add(SAMPLE_NS));
         q.pending.push_back(Arc::clone(frame));
         q.bytes += size;
-        self.wake.notify_one();
+        if q.socket.is_some() {
+            self.wake.notify_one();
+        }
     }
 
     pub fn send_loop(&self, source: &str, route: &str) {
         let mut q = self.queue.lock().unwrap();
+        let mut failed = false;
         while !q.closed {
+            if q.socket.is_none()
+                && let Some(path) = q.path.clone()
+            {
+                // Retry in this route's own worker. An unsubscribe, close, or
+                // even a new subscription to the same path invalidates this FD.
+                drop(q);
+                let result = Self::connect(&path);
+                q = self.queue.lock().unwrap();
+                if !q.path.as_ref().is_some_and(|p| Arc::ptr_eq(&path, p)) {
+                    failed = false;
+                    continue;
+                }
+                match result {
+                    Ok(socket) => {
+                        q.socket = Some(socket);
+                        failed = false;
+                    }
+                    Err(e) => {
+                        if !failed {
+                            eprintln!(
+                                "gate-ingest source={source} route={route} connect_error={:?}",
+                                e.kind()
+                            );
+                            failed = true;
+                        }
+                        q = self
+                            .wake
+                            .wait_timeout(q, Duration::from_millis(100))
+                            .unwrap()
+                            .0;
+                        continue;
+                    }
+                }
+            }
             let (Some(frame), Some(socket)) = (q.pending.front(), q.socket.as_ref()) else {
                 q = self.wake.wait(q).unwrap();
                 continue;

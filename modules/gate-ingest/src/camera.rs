@@ -1,3 +1,5 @@
+mod v4l2;
+
 use crate::{Input, InputResult, Layout, h264::Matrix, route::MAX_BYTES};
 use image::{ImageFormat, ImageReader, Limits};
 use rscam::{Camera, Config, IntervalInfo, ResolutionInfo};
@@ -50,7 +52,12 @@ fn modes(camera: &Camera) -> Vec<Config<'static>> {
     modes
 }
 
-fn unpack((width, height): Size, format: [u8; 4], bytes: &[u8]) -> InputResult<(Layout, Vec<u8>)> {
+fn unpack(
+    (width, height): Size,
+    format: [u8; 4],
+    step: usize,
+    bytes: &[u8],
+) -> InputResult<(Layout, Vec<u8>)> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_BYTES as u64 / 3 {
         return Err("camera_size");
     }
@@ -75,9 +82,9 @@ fn unpack((width, height): Size, format: [u8; 4], bytes: &[u8]) -> InputResult<(
         }
         decoded.into_rgb8().into_raw()
     } else {
-        // For single-plane, uncompressed capture bytesused includes row padding.
-        let step = bytes.len() / h;
-        if step * h != bytes.len() || bytes.len() > MAX_BYTES {
+        // Use negotiated bytesperline. A truncated payload can still be
+        // divisible by height, giving an incorrect start for every later row.
+        if step.checked_mul(h) != Some(bytes.len()) || bytes.len() > MAX_BYTES {
             return Err("camera_stride");
         }
         match &format {
@@ -102,26 +109,16 @@ fn unpack((width, height): Size, format: [u8; 4], bytes: &[u8]) -> InputResult<(
 }
 
 pub fn capture(path: &str, input: &mut Input) -> InputResult {
-    let mut camera = Camera::new(path).map_err(|_| "camera_open")?;
-    for mode in modes(&camera) {
+    let modes = modes(&Camera::new(path).map_err(|_| "camera_open")?);
+    let mut last_error = "camera_mode";
+    for mode in modes {
         input.routes.running()?;
-        // rscam verifies negotiated width, height, fourcc, field and interval.
-        if camera.start(&mode).is_err() {
-            continue;
-        }
-        loop {
-            input.routes.running()?;
-            let frame = camera.capture().map_err(|_| "camera_read")?;
-            let pts = i64::try_from(frame.get_timestamp())
-                .ok()
-                .filter(|t| *t != 0)
-                .and_then(|t| t.checked_mul(1000));
-            let (layout, rgb) = unpack(frame.resolution, frame.format, &frame)?;
-            drop(frame);
-            input.deliver(layout, &rgb, pts)?;
+        match v4l2::Capture::start(path, &mode) {
+            Ok(camera) => return camera.run(input),
+            Err(reason) => last_error = reason,
         }
     }
-    Err("camera_mode")
+    Err(last_error)
 }
 
 #[cfg(test)]
@@ -130,10 +127,12 @@ mod tests {
     #[test]
     fn yuyv_ignores_row_padding_and_rejects_truncated_rows() {
         let bytes = [16, 128, 235, 128, 9, 9, 235, 128, 16, 128, 9, 9];
-        let (layout, rgb) = unpack((2, 2), *b"YUYV", &bytes).unwrap();
+        let (layout, rgb) = unpack((2, 2), *b"YUYV", 6, &bytes).unwrap();
         assert_eq!(layout.stride, 6);
         assert_eq!(rgb, [0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0]);
-        assert!(unpack((2, 2), *b"YUYV", &bytes[..7]).is_err());
+        assert!(unpack((2, 2), *b"YUYV", 6, &bytes[..7]).is_err());
+        assert!(unpack((2, 2), *b"YUYV", 6, &bytes[..10]).is_err());
+        assert!(unpack((2, 2), *b"RGB3", 8, &[0; 14]).is_err());
     }
 
     #[test]
@@ -163,18 +162,16 @@ mod tests {
                 monotonic_ns()
             ));
             let listener = Listener::bind(&path).unwrap();
-            route.subscribe(path.to_str().unwrap()).unwrap();
+            route.subscribe(path.to_str().unwrap());
             let socket = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
             socket
         };
-        let audit = receiver(&routes.audit);
-        let stream = receiver(&routes.stream);
         let fd_count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
         let initial = fd_count();
-        let (wide, pixels) = unpack((4, 2), *b"RGB3", &[99; 32]).unwrap();
+        let (wide, pixels) = unpack((4, 2), *b"RGB3", 16, &[99; 32]).unwrap();
         struct Cleanup<'a>(&'a Routes);
         impl Drop for Cleanup<'_> {
             fn drop(&mut self) {
@@ -186,6 +183,9 @@ mod tests {
             let _cleanup = Cleanup(&routes);
             scope.spawn(|| routes.audit.send_loop("test", "audit"));
             scope.spawn(|| routes.stream.send_loop("test", "stream"));
+            let audit = receiver(&routes.audit);
+            let stream = receiver(&routes.stream);
+            let initial = fd_count();
             for i in 0..100i64 {
                 input.deliver(wide, &pixels, Some(i * 500_000_000)).unwrap();
                 let pkt = stream.recv().unwrap();
@@ -200,7 +200,7 @@ mod tests {
                 received.push(audit.recv().unwrap().msg["frame_id"].as_u64().unwrap());
             }
             assert!(received.len() < 15);
-            let (tall, pixels) = unpack((2, 4), *b"RGB3", &[27; 24]).unwrap();
+            let (tall, pixels) = unpack((2, 4), *b"RGB3", 6, &[27; 24]).unwrap();
             input.deliver(tall, &pixels, None).unwrap();
             let new = state.recv().unwrap().msg["session_id"].clone();
             assert_ne!(old, new);
@@ -215,6 +215,6 @@ mod tests {
                 assert_eq!(pkt.buffers[0].bytes(), pixels);
             }
         });
-        assert!(fd_count() < initial);
+        assert!(fd_count() <= initial);
     }
 }

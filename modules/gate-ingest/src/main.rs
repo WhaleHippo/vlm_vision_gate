@@ -176,7 +176,16 @@ impl Input {
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match config.adapter.as_str() {
                     "file" => h264::file(&config.endpoint, &mut self),
-                    "rtsp" => rtsp::play(&config.endpoint, &mut self),
+                    "rtsp" => {
+                        rtsp::play(&config.endpoint, &mut self)?;
+                        // An RTCP BYE ends a recording, but a live camera
+                        // may be rebooting. Reopen it under a new session.
+                        if config.kind == "camera" {
+                            Err("rtsp_bye")
+                        } else {
+                            Ok(())
+                        }
+                    }
                     _ => camera::capture(&config.endpoint, &mut self),
                 }
             }))
@@ -275,13 +284,7 @@ fn run() -> io::Result<()> {
                 if msg["type"] == "unsubscribe" {
                     route.unsubscribe();
                 } else if let Some(path) = msg["socket"].as_str() {
-                    if let Err(e) = route.subscribe(path) {
-                        eprintln!(
-                            "gate-ingest source={source} route={} connect_error={:?}",
-                            msg["route"],
-                            e.kind()
-                        );
-                    }
+                    route.subscribe(path);
                 } else {
                     continue;
                 }
@@ -305,7 +308,7 @@ fn run() -> io::Result<()> {
     }
     if let Some(worker) = decoder {
         worker.thread().unpark();
-        // Blocking V4L2 capture and DNS can outlive a device. Never let them
+        // Device setup and DNS can outlive a device. Never let them
         // prevent process exit, which releases any stuck kernel handles.
         let deadline = Instant::now() + Duration::from_millis(250);
         while !worker.is_finished() && Instant::now() < deadline {
