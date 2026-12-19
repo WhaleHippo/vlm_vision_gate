@@ -1,4 +1,4 @@
-use super::{Role, invalid};
+use super::{AuditCommand, Role, invalid};
 use serde_json::{Value, json};
 use std::io;
 
@@ -18,6 +18,7 @@ fn contract(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
         "configure" => ("ready", &[]),
         "shutdown" => ("stopped", &[]),
         "command" => ("command_result", COMMAND),
+        "audit_command" => ("audit_command_result", &["management_id"]),
         "detect" => ("detect_result", DETECT),
         "enqueue" => ("enqueue_result", KEY),
         "infer" => ("infer_result", &["request_id"]),
@@ -70,6 +71,8 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
         "configure" | "ready" | "shutdown" | "stopped" => &[],
         "control_open" | "control_close" => &["connection_id"],
         "command" | "command_result" => COMMAND,
+        "audit_command" | "audit_command_result" => &["management_id"],
+        "audit_changed" => &["list_version"],
         "subscribe" | "unsubscribe"
             if matches!(msg["route"].as_str(), Some("stream" | "audit")) =>
         {
@@ -96,11 +99,19 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
     };
     for &k in ids {
         if match k {
-            "generation" | "frame_id" => !msg[k].is_u64(),
+            "generation" | "frame_id" | "list_version" => !msg[k].is_u64(),
             _ => !text(msg, k),
         } {
             return Err(invalid("missing identifier"));
         }
+    }
+    if ty == "audit_command" || (ty == "command" && msg.get("audit").is_some()) {
+        if msg.get("source_id").is_some() || msg.get("op").is_some() {
+            return Err(invalid("ambiguous management command"));
+        }
+        let command: AuditCommand = serde_json::from_value(msg["audit"].clone())
+            .map_err(|_| invalid("invalid audit command"))?;
+        command.validate().map_err(invalid)?;
     }
     if ty.ends_with("_result") || matches!(ty, "ready" | "stopped" | "stream_state") {
         match msg["ok"].as_bool() {
