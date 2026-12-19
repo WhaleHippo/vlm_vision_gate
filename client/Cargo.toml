@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "vision-gate-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-build"]
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+rust_h264 = "0.6.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", default-features = false, features = ["wry", "x11", "custom-protocol", "common-controls-v6"], optional = true }
+
+[dev-dependencies]
+h264r = { version = "0.2", features = ["encoder"] }
