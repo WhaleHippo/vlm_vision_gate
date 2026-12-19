@@ -54,8 +54,14 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
   [streaming SSH tunnel](docs/streaming.md) remains. Losing the last tunnel
   must stop all streams while audit and storage continue.
 - Test detector errors, blur failures and valid empty detections separately.
-  The current [fallback policy](docs/storage.md) allows unblurred images
-  in both streams and storage.
+  Both [streams](docs/streaming.md#예외-송출) and [stored photos](docs/storage.md#사진마다-얼굴-처리)
+  use the unblurred frame on empty detections or processing failures.
+  Record the reason for failures. Save one full-resolution lossless WebP
+  per valid result, using the blurred copy when face blurring succeeds.
+- Keep [temporary queue files](docs/storage.md#판정-대기용-임시-파일) in
+  the container's writable layer without a volume or bind mount. They
+  may contain unblurred frames and do not require WebP. Verify cleanup
+  after use and on container startup.
 
 ### Logs and stored data
 
