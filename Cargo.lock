@@ -271,6 +271,7 @@ version = "0.1.0"
 dependencies = [
  "gate-ipc",
  "image",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
