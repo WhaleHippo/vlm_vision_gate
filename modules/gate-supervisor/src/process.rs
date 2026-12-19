@@ -168,6 +168,12 @@ impl Worker {
                         return;
                     }
                     self.ready = true;
+                    if *node == Audit
+                        && let Some(version) = packet.msg["list_version"].as_u64()
+                    {
+                        // A process may have saved a new list just before losing the reply.
+                        events.push(Event::AuditReady(version));
+                    }
                 }
                 Ok(packet) if packet.buffers.is_empty() => {
                     events.push(Event::Message(node.clone(), packet.msg))
@@ -185,6 +191,7 @@ impl Worker {
 }
 
 pub enum Event {
+    AuditReady(u64),
     Message(Node, Value),
     Exited(Node, bool),
 }

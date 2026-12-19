@@ -1,8 +1,10 @@
+mod audit;
 mod channel;
 mod config;
 mod process;
 mod tunnel;
 
+use audit::AuditManagement;
 use channel::{Channel, Clients, Request};
 use config::Config;
 use process::{Event, Node::*, Pool};
@@ -27,6 +29,7 @@ struct Supervisor<'a> {
     pool: Pool<'a>,
     clients: Clients,
     tunnels: Tunnels,
+    audit: AuditManagement,
     spool_cleaned: bool,
     channels: BTreeMap<String, Channel>,
 }
@@ -36,6 +39,7 @@ impl<'a> Supervisor<'a> {
         Ok(Self {
             pool: Pool::new(config),
             clients: Clients::default(),
+            audit: AuditManagement::default(),
             spool_cleaned: false,
             tunnels: Tunnels::bind(&config.tunnel)?,
             channels: config
@@ -69,10 +73,14 @@ impl<'a> Supervisor<'a> {
                 self.cancel_all("control_closed");
             }
             Some("command") if self.clients.open.contains(id) => {
-                let channel = msg["source_id"]
+                let req = Request::new(msg, &self.clients);
+                if req.msg.get("audit").is_some() {
+                    self.audit.enqueue(req, &self.pool, &self.clients);
+                    return;
+                }
+                let channel = req.msg["source_id"]
                     .as_str()
                     .and_then(|id| self.channels.get_mut(id));
-                let req = Request::new(msg, &self.clients);
                 if let Some(ch) = channel {
                     ch.enqueue(req, &self.pool, &self.clients);
                 } else {
@@ -87,6 +95,9 @@ impl<'a> Supervisor<'a> {
         let pool = &mut self.pool;
         match event {
             Event::Message(Control, msg) => self.control(msg),
+            Event::AuditReady(version) => self.audit.observe_version(pool, version),
+            Event::Message(Audit, msg) => self.audit.message(&msg, pool, &self.clients),
+            Event::Exited(Audit, _) => self.audit.lost(pool, &self.clients),
             Event::Message(Ingest(id), msg) if msg["type"] == "input_state" => {
                 self.channels
                     .get_mut(&id)
@@ -130,6 +141,7 @@ impl<'a> Supervisor<'a> {
 
     fn reconcile(&mut self) {
         let pool = &mut self.pool;
+        self.audit.tick(pool, &self.clients);
         let config = pool.config;
         if pool.can_start(&Control) {
             let ids: Vec<_> = config.sources.keys().collect();
