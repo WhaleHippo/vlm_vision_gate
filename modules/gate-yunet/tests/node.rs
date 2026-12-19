@@ -177,8 +177,8 @@ fn management_eof_releases_listener_and_idle_clients() {
     assert!(!node.dir.join("detect.sock").exists());
 }
 
-// Set YUNET_TEST_DIR to a directory containing the OpenCV Zoo 2023mar
-// yunet.onnx and scikit-image's 512x512 NASA astronaut.png.
+// Run once per OpenCV Zoo model (2023mar and 2026may). YUNET_TEST_DIR
+// contains the selected yunet.onnx and scikit-image's 512x512 NASA astronaut.png.
 #[test]
 #[ignore = "requires YUNET_TEST_DIR with model and NASA astronaut test photo"]
 fn cpu_yunet_inverts_portrait_and_landscape_and_isolates_purposes() {
@@ -204,7 +204,16 @@ fn cpu_yunet_inverts_portrait_and_landscape_and_isolates_purposes() {
     assert_eq!(empty["ok"], true, "{empty}");
     assert_eq!(empty["faces"], json!([]));
 
-    for (w, h, x, y) in [(1024, 640, 400, 48), (640, 1024, 64, 400)] {
+    // Change geometry on the same workers. The smaller frames require 31
+    // pixels of padding on each axis for the dynamic model, without scaling.
+    for (w, h, x, y) in [
+        (1024, 640, 400, 48),
+        (513, 577, 1, 63),
+        (640, 1024, 64, 400),
+        (577, 513, 63, 1),
+        (997, 529, 459, 13),
+        (1920, 1080, 1320, 540),
+    ] {
         let stream = node.connect();
         let photo = request("storage", "photo", w, h);
         let stride = photo["stride_bytes"].as_u64().unwrap() as usize;
@@ -233,8 +242,9 @@ fn cpu_yunet_inverts_portrait_and_landscape_and_isolates_purposes() {
             eprintln!("{w}x{h} {} {boxes:?}", reply["purpose"]);
             assert_eq!(boxes.len(), 1);
             let [left, top, width, height] = boxes[0];
-            assert!((left..left + width).contains(&(x + 225)));
-            assert!((top..top + height).contains(&(y + 114)));
+            // Merely containing the face center can hide a padding offset.
+            assert!((left + width / 2).abs_diff(x + 225) <= 12);
+            assert!((top + height / 2).abs_diff(y + 114) <= 12);
             assert!((60..150).contains(&width) && (65..155).contains(&height));
         }
         assert_eq!(buffer.bytes(), pixels);
