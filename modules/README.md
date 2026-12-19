@@ -11,7 +11,7 @@
 | `gate-yunet` | 장치에서 공유 | CPU에서만 얼굴을 검출한다. 중계용과 저장용 요청을 별도 큐와 작업 스레드로 처리하고 요청 이미지 기준 좌표·미검출·오류를 반환한다. |
 | `gate-filter` | 판정 소스 전용 1개 | 입력 종류와 관계없이 후보마다 [품질과 유사도](../docs/preprocessing.md)를 검사한다. 통과한 프레임의 원본과 판정용 이미지(긴 변 최대 960px)를 `gate-audit`에 보낸다. 등록 성공 시 비교 기준을 갱신한다. |
 | `gate-audit` | 판정 소스 전용 1개 | 선별된 이미지와 검증한 YAML 프롬프트의 [큐 등록 결과](../docs/ipc.md#판정-큐-등록-확인)를 `gate-filter`에 알린다. [판정 큐](../docs/audit.md#판정-큐와-순차-처리)의 요청을 순서대로 한 건씩 처리한다. 유효한 결과와 원본은 `gate-storage`로 넘기고 호출 오류는 로그만 남긴다. |
-| `gate-vlm-client` | 장치에서 공유 | 기존 로컬 VLM의 [OpenAI 호환 API](../docs/audit.md#로컬-vlm의-openai-호환-api)에 판정용 이미지 한 장과 해당 YAML 프롬프트를 요청당 한 번만 보낸다. 응답에서 추출한 판정 내용이나 오류를 내부 요청 ID와 함께 돌려준다. |
+| `gate-vlm-client` | 장치에서 공유 | 기존 로컬 VLM의 [OpenAI 호환 API](../docs/audit.md#로컬-vlm의-openai-호환-api) 중 Chat Completions와 Responses를 지원한다. 선택한 경로에 판정용 이미지 한 장과 해당 YAML 프롬프트를 요청당 한 번만 보낸다. 판정 내용이나 오류를 내부 요청 ID와 함께 돌려준다. |
 | `gate-storage` | 저장소당 1개 | 사진마다 YuNet을 다시 호출한다. [얼굴 처리 결과](../docs/storage.md#사진마다-얼굴-처리)에 따라 선택한 입력 해상도 사진을 무손실 WebP로 인코딩한다. 요청별로 [`image.webp`와 `result.json`](../docs/storage.md#저장-단위)을 저장하고 기본 7일 뒤 함께 삭제한다. [TCP 수신자](../docs/storage.md#tcp-판정-결과-수신)에게 연결 후 새로 저장된 두 파일을 함께 보낸다. |
 
 `gate-audit`는 [판정 전 대기 건](../docs/audit.md#판정-큐-용량과-임시-저장)을 메모리와 컨테이너 내부 임시 파일에 나눠 관리한다. 블러 전 프레임을 대기용 파일에 기록할 때는 WebP 변환이 필요하지 않다. 전체 큐가 가득 차면 새 건만 건너뛴다.

@@ -75,18 +75,25 @@ audit:
 
 ## 로컬 VLM의 OpenAI 호환 API
 
-[D52](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 설정한 로컬 VLM의 OpenAI 호환 API만 호출한다. 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답을 돌려줄 때는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
+[D52·D53](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 설정한 로컬 VLM의 OpenAI 호환 API 두 종류를 지원한다. **판정 요청 한 건은 선택한 경로로 한 번만 보낸다.** 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답에는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
 
-아래는 [OpenAI Chat Completions 규격](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)을 적용한 **설계 예시**다. 로컬 서버의 엔드포인트, 주소, 모델 ID, 이미지 인코딩, 인증 방식과 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
+[vLLM의 OpenAI 호환 서버](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/)는 두 경로를 모두 제공한다. 실제로 사용하는 vLLM 버전과 모델에서 이미지 한 장과 텍스트를 함께 처리할 수 있는지 확인한다. Chat Completions에는 모델에 맞는 채팅 템플릿이 필요하다.
 
-| 항목 | 요청과 응답 처리 예시 |
-| --- | --- |
-| 호출 | 설정한 로컬 서버에 `POST /v1/chat/completions`를 보낸다. `model`에는 서버에서 제공하는 모델 ID를 지정하고 `stream`은 `false`로 둔다. |
-| 텍스트 | `messages[0].role`은 `user`다. `messages[0].content` 배열의 첫 항목은 `type: text`이며 큐에 등록한 `audit.prompt`를 `text`에 넣는다. |
-| 이미지 | 같은 배열의 두 번째 항목은 `type: image_url`이다. `image_url.url`에 블러 전 판정용 이미지 한 장을 [Base64 데이터 URL](https://developers.openai.com/api/docs/guides/images-vision)로 넣는다. |
-| 응답 | `gate-vlm-client`가 `choices[0].message.content`의 문자열을 요청 ID와 함께 돌려준다. `gate-audit`가 문자열을 JSON으로 파싱하고 [판정 내용](#결과-예시)을 검증한다. |
+아래는 [이미지 입력 규격](https://developers.openai.com/api/docs/guides/images-vision)에 맞춘 **설계 예시**다. `model`에는 로컬 서버의 모델 ID를 넣고 `stream`은 `false`로 둔다. 두 방식 모두 큐에 등록한 `audit.prompt`와 블러 전 판정용 이미지 한 장을 보낸다. 이미지는 [Base64 데이터 URL](https://docs.vllm.ai/en/stable/features/multimodal_inputs/)로 넣는 안이다.
 
-HTTP 오류, 응답 기한 초과, 판정 내용 누락이나 형식 오류는 [호출 실패](#판정-큐와-순차-처리)로 처리한다. 클라이언트의 자동 재시도를 끄고 다음 요청으로 넘어간다.
+| 항목 | [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) | [Responses](https://developers.openai.com/api/docs/guides/text) |
+| --- | --- | --- |
+| 호출 | `POST /v1/chat/completions` | `POST /v1/responses` |
+| 사용자 메시지 | `messages[0].role`은 `user`, 입력 항목은 `messages[0].content` 배열 | `input[0].role`은 `user`, 입력 항목은 `input[0].content` 배열 |
+| 텍스트 | `type`은 `text`, 프롬프트는 `text` 필드 | `type`은 `input_text`, 프롬프트는 `text` 필드 |
+| 이미지 | `type`은 `image_url`, 데이터 URL은 `image_url.url` 필드 | `type`은 `input_image`, 데이터 URL은 `image_url` 필드에 문자열로 지정 |
+| 판정 내용 | `choices[0].message.content` 문자열 | `output` 배열에서 `type`이 `message`이고 `role`이 `assistant`인 응답의 `content`를 찾아 `output_text` 항목의 `text`를 읽는다. |
+
+Responses의 `output`에는 추론 정보가 먼저 올 수 있다. [응답 구조](https://developers.openai.com/api/docs/guides/text)에 따라 항목의 유형을 확인하고, 완료된 답변에서 판정 문자열을 꺼낸다. 두 방식 모두 `gate-audit`가 이 문자열을 JSON으로 파싱하고 [판정 내용](#결과-예시)을 검증한다.
+
+HTTP 오류, 응답 기한 초과, 거부·미완료 응답, 판정 내용 누락이나 형식 오류는 [호출 실패](#판정-큐와-순차-처리)로 처리한다. 클라이언트의 자동 재시도를 끄고 다른 경로로 재전송하지 않는다. 오류를 기록한 뒤 다음 요청으로 넘어간다.
+
+경로 선택 방식과 기본값, 접속 주소, 모델 ID, 이미지 인코딩, 인증 방식과 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
 
 ## 결과 예시
 
