@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!ipc/Cargo.toml
+!ipc/src/**/*.rs
+!modules/gate-*/Cargo.toml
+!modules/gate-*/src/**/*.rs
+!deploy/notices/runtime.txt

@@ -89,6 +89,15 @@ fn parse_yaml(bytes: &[u8]) -> io::Result<Script> {
     })
 }
 
+pub fn prepare_spool() -> io::Result<PathBuf> {
+    let spool = PathBuf::from(
+        env::var_os("AUDIT_SPOOL_DIR").unwrap_or_else(|| "/var/spool/vision-gate/audit".into()),
+    );
+    crate::spool::prepare(&spool)
+        .map_err(|e| io::Error::new(e.kind(), "AUDIT_SPOOL_DIR preparation failed"))?;
+    Ok(spool)
+}
+
 impl Config {
     pub fn read(routes: Routes) -> io::Result<Self> {
         if routes.source_id.trim().is_empty()
@@ -98,11 +107,7 @@ impl Config {
         {
             return Err(invalid_at("configure missing route"));
         }
-        let spool = PathBuf::from(
-            env::var_os("AUDIT_SPOOL_DIR").unwrap_or_else(|| "/var/spool/vision-gate/audit".into()),
-        );
-        crate::spool::prepare(&spool)
-            .map_err(|e| io::Error::new(e.kind(), "AUDIT_SPOOL_DIR preparation failed"))?;
+        let spool = prepare_spool()?;
         let config_dir = PathBuf::from(
             env::var_os("GATE_CONFIG_DIR").unwrap_or_else(|| "/etc/vision-gate".into()),
         );

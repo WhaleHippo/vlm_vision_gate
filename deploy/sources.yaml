@@ -1,0 +1,6 @@
+version: 1
+sources:
+  - source_id: clip
+    kind: video
+    adapter: file
+    endpoint: /media/input/clip.mp4

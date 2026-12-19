@@ -1,0 +1,24 @@
+# MediaMTX v1.22.1. The supervisor adds the authenticated publisher at runtime.
+authMethod: internal
+authInternalUsers:
+  - user: any
+    permissions:
+      - action: read
+rtsp: true
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [tcp]
+rtspAuthMethods: [basic]
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+api: false
+metrics: false
+pprof: false
+playback: false
+pathDefaults:
+  source: publisher
+  overridePublisher: false
+paths:
+  clip: {}

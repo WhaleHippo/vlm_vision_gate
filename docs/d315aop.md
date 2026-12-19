@@ -138,7 +138,7 @@ dpkg-query -W nvidia-l4t-core
 
 ## Dockerfile 한 개로 구성하는 빌드안
 
-1. **빌드 단계**에서 대상 BSP에 맞는 ARM64 헤더·라이브러리 모음(sysroot)과 크로스 링커를 준비한다. Rust 대상 후보는 [`aarch64-unknown-linux-gnu`](https://doc.rust-lang.org/rustc/platform-support/aarch64-unknown-linux-gnu.html)다. 모든 Rust 바이너리를 release로 빌드한다.
+1. [빌드 단계](run.md#이미지)에서 Rust의 `aarch64-unknown-linux-musl` 타깃과 rust-lld로 CPU 구현을 정적 링크한다. 대상 BSP의 동적 라이브러리가 필요한 장치 전용 구현을 추가할 때는 해당 sysroot와 링커를 다시 확인한다.
 2. **실행 단계**에는 호스트와 호환되는 ARM64 기반 이미지에 release 바이너리, 필요한 실행 라이브러리, 버전과 체크섬을 고정한 [MediaMTX Linux ARM64 바이너리](https://mediamtx.org/docs/kickoff/install)를 넣는다. 컴파일러와 빌드용 sysroot는 제외한다.
 3. **컨테이너 시작 시** [주 프로세스의 자식 관리 책임](https://docs.docker.com/engine/containers/multi-service_container/)을 `gate-supervisor`가 맡는다. 실행 설정과 가중치는 읽기 전용으로 연결하고 기존 VLM에는 클라이언트로만 접속한다.
 
@@ -146,7 +146,7 @@ dpkg-query -W nvidia-l4t-core
 
 ```sh
 cargo test --workspace --release --locked
-cargo build --workspace --bins --release --target aarch64-unknown-linux-gnu --locked
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --workspace --bins --release --target aarch64-unknown-linux-musl --locked
 ```
 
 ## 의존성과 라이선스
@@ -157,7 +157,7 @@ cargo build --workspace --bins --release --target aarch64-unknown-linux-gnu --lo
 
 ## 검증 계획
 
-[D51](decisions.md#확정-사항)에 따라 구현 후 **개발 호스트에서 내려받은 동영상으로 판정 기능을 확인**한다. 개발 호스트에서 실행할 수 있는 release 빌드를 사용하며 D315AOP나 카메라는 필요 없다. 카메라 대수별 처리량, 장치 자원 사용량과 [카메라 촬영부터 화면 표시까지의 지연](streaming.md#영상-지연-목표)은 이번 시험에서 측정하지 않는다.
+[D51](decisions.md#확정-사항)에 따라 **개발 호스트에서 내려받은 동영상으로 판정 기능을 확인**한다. 개발 호스트에서 실행할 수 있는 release 빌드를 사용하며 D315AOP나 카메라는 필요 없다. 카메라 대수별 처리량, 장치 자원 사용량과 [카메라 촬영부터 화면 표시까지의 지연](streaming.md#영상-지연-목표)은 이번 시험에서 측정하지 않는다.
 
 ### 동영상으로 판정 기능 확인
 

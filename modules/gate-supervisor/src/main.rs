@@ -27,6 +27,7 @@ struct Supervisor<'a> {
     pool: Pool<'a>,
     clients: Clients,
     tunnels: Tunnels,
+    spool_cleaned: bool,
     channels: BTreeMap<String, Channel>,
 }
 
@@ -35,6 +36,7 @@ impl<'a> Supervisor<'a> {
         Ok(Self {
             pool: Pool::new(config),
             clients: Clients::default(),
+            spool_cleaned: false,
             tunnels: Tunnels::bind(&config.tunnel)?,
             channels: config
                 .sources
@@ -169,6 +171,21 @@ impl<'a> Supervisor<'a> {
                     &json!({"type":"configure","source_id":id,"listen":config.socket("filter"),
                     "audit_socket":config.socket("audit")}),
                 );
+            }
+        } else if !self.spool_cleaned && pool.can_start(&Audit) {
+            pool.start(Audit, &json!({"type":"configure","cleanup_only":true}));
+        }
+        // The last run may have left unblurred frames, even without a
+        // current selection. Wait for the initial cleanup before decoding,
+        // but keep streaming available if audit configuration fails.
+        if !self.spool_cleaned {
+            if pool.ready(&Audit) {
+                self.spool_cleaned = true;
+                if config.audit.is_none() {
+                    pool.stop(&Audit);
+                }
+            } else if !pool.failed(&Audit) {
+                return;
             }
         }
         let audit = [Vlm, Audit, Filter];

@@ -76,6 +76,17 @@ fn main() -> io::Result<()> {
     if msg["type"] != "configure" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    if msg["cleanup_only"] == true {
+        config::prepare_spool().inspect_err(|_| {
+            let _ = management.send_msg(&response(&msg, Some("spool_cleanup_failed")));
+        })?;
+        management.send_msg(&response(&msg, None))?;
+        let stop = management.recv()?.msg;
+        if stop["type"] != "shutdown" {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        return management.send_msg(&response(&stop, None));
+    }
     let (config, listener) = prepare(&msg).inspect_err(|_| {
         let _ = management.send_msg(&response(&msg, Some("invalid_config")));
     })?;

@@ -4,7 +4,10 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     hash::{DefaultHasher, Hasher},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -17,8 +20,24 @@ fn owned_name(name: &str) -> bool {
         .is_some_and(|(run, n)| run.parse::<u128>().is_ok() && n.parse::<u64>().is_ok())
 }
 
+fn mount_id(path: &Path) -> io::Result<u64> {
+    let dir = File::open(path)?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
+    info.lines()
+        .find_map(|s| s.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or(io::ErrorKind::InvalidData.into())
+}
+
 pub fn prepare(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if std::env::var_os("GATE_CONTAINER").is_some() {
+        // The image already contains this directory. Check before creating
+        // or deleting anything, including when a parent is a bind mount.
+        if mount_id(dir)? != mount_id(Path::new("/"))? {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    } else {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
     let metadata = dir.symlink_metadata()?;
     if !metadata.is_dir()
         || metadata.permissions().mode() & 0o022 != 0

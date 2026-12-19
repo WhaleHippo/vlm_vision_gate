@@ -1,0 +1,108 @@
+# Linux에서 빌드와 실행
+
+이 구성은 CPU에서 실행한다. VLM과 SSH 서버는 호스트에 이미 있어야 한다. [장치 BSP](d315aop.md#기준-장치와-bsp)의 드라이버나 Jetson 전용 라이브러리를 이미지에 설치하지 않는다.
+
+## 이미지
+
+저장소 루트에서 [단일 Dockerfile](../Dockerfile)을 사용한다. 빌드 머신은 Linux AMD64 또는 ARM64다.
+
+```sh
+docker buildx build --platform linux/arm64 --load -t vision-gate:arm64 .
+```
+
+Rust 1.95.0 빌드 단계에서 대상의 musl 표준 라이브러리와 rust-lld로 크로스 컴파일한다. 최종 scratch 이미지에는 정적으로 링크한 release 바이너리 9개, SHA-256을 고정한 [MediaMTX v1.22.1](https://github.com/bluenviron/mediamtx/releases/tag/v1.22.1)과 라이선스 고지문을 둔다. 호스트에서 컨테이너 자체를 시험하려면 위 명령에 `--platform linux/amd64`와 `-t vision-gate:amd64`를 사용한다. ARM64 이미지는 실기기에서 실행하기 전에 사용자가 BSP와 카메라 장치 권한을 확인한다.
+
+Linux의 /proc, memfd와 Unix SOCK_SEQPACKET이 필요하다. 저장 경로는 openat2와 renameat2를 지원하는 커널과 파일 시스템을 사용한다.
+
+```sh
+cargo build --workspace --bins --release --locked
+cargo test --workspace --release --locked
+rustup target add aarch64-unknown-linux-musl
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --workspace --bins --release --locked --target aarch64-unknown-linux-musl
+```
+
+## 설정과 마운트
+
+1. 호스트 전용 디렉터리에 [sources.yaml](../deploy/sources.yaml), [audit.yaml](../deploy/audit.yaml), [mediamtx.yml](../deploy/mediamtx.yml)을 복사한다. 문 개폐 프롬프트는 시험 예시다. [운영 기준](decisions.md#보류한-질문)은 운영자가 작성한다. 기록 만료 기준은 [storage.yaml](storage.md#보관-기간-설정안)로 바꾼다.
+2. [OpenCV Zoo의 CPU용 YuNet 모델](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)에서 `face_detection_yunet_2023mar.onnx`를 같은 디렉터리의 `yunet.onnx`로 준비한다. 예시 SHA-256은 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`다. 모델과 해당 고지문은 배포 환경에서 관리한다. **얼굴이 없거나 검출·블러에 실패하면 블러 전 영상과 사진을 사용한다.**
+3. 입력 ID는 영숫자, 밑줄, 하이픈으로 1~64바이트다. [카메라와 비디오 설정 예시](streaming.md#카메라와-비디오-설정-예시)에 맞춰 sources.yaml을 작성하고 같은 이름을 mediamtx.yml의 paths에 등록한다. 카메라는 V4L2(RGB3, MJPG, YUYV), 파일은 H.264 AVC1 MP4, 네트워크는 H.264 RTSP over TCP를 사용한다. V4L2 장치만 필요한 경우 `--device=/dev/video0`처럼 지정한다. 단일 원본 RGB 버퍼 상한은 64 MiB다. 녹화가 끝나면 자동으로 다시 열지 않는다.
+4. 기존 로컬 서버의 HTTP 주소(루프백 또는 호스트 자신의 IP), 실제 이미지 지원 모델 ID, 필요시 API 키를 지정한다. [두 API와 이미지 형식](d315aop.md#vlm-호출-방식-선택)을 확인한다. 호스트 내부망 IP와 방화벽에서만 결과 포트를 허용한다. 결과 포트는 인증 없이 사진과 판정을 전송한다. `GATE_RESULT_ADDR`를 생략하면 결과 TCP 수신을 시작하지 않는다.
+5. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`를 기동 시 환경변수로 전달한다. 감독자가 MediaMTX에 게시 전용 사용자를 추가한다. 사용자 이름에 `any`와 콜론을 사용하지 않는다. 인증값을 YAML이나 이미지에 넣지 않는다. 제어와 재생은 루프백만 허용하며 재생에는 인증이 필요 없다.
+
+아래 예시에서 `CONFIG`, `INPUT`, `RECORDS`는 호스트의 절대 경로이고 `INPUT/clip.mp4`는 읽기 전용이다. `RECORDS`는 SSD/HDD 전용 저장 디렉터리다. `/run/vision-tunnel`은 등록 명령이 사용할 호스트 디렉터리다. 컨테이너는 UID와 GID 1000으로 실행한다. 기동 전에 이 계정에 설정·모델·입력의 읽기 권한과 기록·터널 디렉터리의 쓰기 권한을 부여한다. 장치가 별도 그룹에 속하면 Docker의 `--group-add`로 해당 GID를 추가한다.
+
+```sh
+export GATE_PUBLISH_USER=gate
+export GATE_PUBLISH_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+docker run --network host --stop-timeout 15 \
+  --mount "type=bind,src=$CONFIG,dst=/etc/vision-gate,readonly" \
+  --mount "type=bind,src=$INPUT,dst=/media/input,readonly" \
+  --mount "type=bind,src=$RECORDS,dst=/var/lib/vision-gate/audit" \
+  --mount type=bind,src=/run/vision-tunnel,dst=/run/vision-tunnel \
+  -e AUDIT_SOURCE_ID=clip -e AUDIT_QUEUE_MAX_ITEMS=1024 \
+  -e AUDIT_QUEUE_MAX_BYTES=8589934592 -e AUDIT_QUEUE_MEMORY_BYTES=1073741824 \
+  -e GATE_PUBLISH_USER -e GATE_PUBLISH_PASSWORD -e GATE_RESULT_ADDR \
+  -e AUDIT_RETENTION_DAYS -e VLM_BASE_URL -e VLM_MODEL_ID -e VLM_API_KEY \
+  -e VLM_API_MODE -e VLM_IMAGE_FORMAT -e VLM_TIMEOUT_SECONDS vision-gate:arm64
+```
+
+큐 상한은 입력 크기와 메모리, 컨테이너의 가용 공간에 맞춘다. [대기 파일](storage.md#판정-대기용-임시-파일)은 마운트하지 않는다. 이미지의 기본 설정 `GATE_CONTAINER=1`을 유지한다. 이 설정에서 대기 파일 경로가 루트와 다른 마운트이면 판정을 시작하지 않는다. `GATE_TEST_STORAGE_DIR`는 호스트 통합 시험 전용이다.
+
+## 구현 기본값과 한도
+
+아래 값은 이 버전의 구현 선택이다. [확정 요구사항](decisions.md)과 [현장 조정이 필요한 전처리](preprocessing.md)를 구분해 적용한다.
+
+| 단계 | 동작 |
+| --- | --- |
+| 입력 | 구독 경로별 대기 한도는 3장·64 MiB다. 판정 표본 간격은 500ms다. |
+| 선별 | 최대 160×90 RGB 축소본에서 노출 변화량을 보정한다. 한 채널 이상이 16 이상 변한 픽셀이 0.15% 미만이면 유사 장면으로 본다. 99.5% 이상이 검거나 하얗게 포화된 장면은 건너뛴다. |
+| 판정 | 위 실행 예시의 1,024건·8 GiB, 메모리 1 GiB가 기본 대기 한도다. 총한도를 낮추면 메모리 기본값도 그 안으로 제한된다. |
+| 얼굴 처리 | YuNet 입력은 640×640, 점수 기준은 0.8, NMS 기준은 0.3이다. 검출 기한은 송출 85ms, 사진 1초다. |
+| 송출 | 원본보다 확대하지 않고 H.264 4:2:0에 맞춰 양 변을 짝수로 조정한다. 최대 픽셀 수는 4096×2160이다. |
+| 저장과 결과 전송 | 저장 큐는 8건·128 MiB다. 결과 TCP는 최대 64개 연결, 연결별 4건·256 MiB, 전송 기한 5초다. 보관 설정을 매초 확인하고 시작·변경·복구 시와 5분 간격으로 정리한다. |
+
+배포 이미지의 `/licenses`에 Rust 의존성 목록과 고지문, [MediaMTX 및 런타임 고지문](../deploy/notices/runtime.txt)을 포함한다. MediaMTX가 사용하는 [filepath-securejoin v0.6.1 소스](https://github.com/cyphar/filepath-securejoin/tree/v0.6.1)는 해당 버전의 저장소에서 받을 수 있다.
+
+## SSH와 제어
+
+[등록 명령](../deploy/stream-tunnel)을 호스트에 설치하고 전용 SSH 계정의 ForceCommand로 지정한다. 해당 계정에는 등록 소켓의 그룹 쓰기 권한과 [지정 포트로의 로컬 포워딩](streaming.md#제어-포트와-재생-포트)만 부여한다. 예를 들어 소켓 디렉터리의 그룹을 전용 그룹으로 지정하고 setgid를 설정하면 새 소켓이 그 그룹을 상속한다. 계정별 포워딩 제한은 SSH 서버가 담당한다. 등록 명령은 Python 3 표준 라이브러리를 쓴다. SSH 연결마다 5초 주기로 표준 입력에 신호를 보낸다. 마지막 신호로부터 30초가 지나거나 마지막 세션이 종료되면 전체 송출을 취소한다. 실제 장치에서 SSH 종료 시점과 네트워크 단절 감지를 별도 검증한다.
+
+호스트에서 직접 제어할 때는 `127.0.0.1:8555`에 TCP로 연결한다. [명령 예시](streaming.md#제어-메시지-예시)대로 한 줄씩 보내고 응답을 읽는다. 터널이 없으면 제어 연결을 하나 이상 열어 두어야 한다. 시작에 성공하면 `rtsp://127.0.0.1:8554/clip`을 TCP로 재생한다. [결과 수신](storage.md#연결과-전송-형식-제안)은 별도 포트에서 연결 이후 새로 저장된 건만 받는다.
+
+## 호스트 통합 시험
+
+Python 3 표준 라이브러리, 위의 host release 빌드, PATH의 MediaMTX v1.22.1을 사용한다. 시험 경로와 포트는 실행마다 분리한다. [Intel 공개 시험 영상](https://github.com/intel-iot-devkit/sample-videos/blob/master/people-detection.mp4)을 사용하는 예시다.
+
+```sh
+work=$(mktemp -d)
+curl -fsSL https://raw.githubusercontent.com/intel-iot-devkit/sample-videos/master/people-detection.mp4 -o "$work/people.mp4"
+curl -fsSL https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx -o "$work/yunet.onnx"
+echo "18ffe8672d741e3e29c9d891d22c59d453720b086c25b35c88b393d55f92f693  $work/people.mp4" | sha256sum -c -
+echo "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4  $work/yunet.onnx" | sha256sum -c -
+python3 tests/integration.py "$work/people.mp4" --yunet "$work/yunet.onnx"
+```
+
+[통합 시험](../tests/integration.py)의 기본 모드는 로컬 HTTP 모의 응답으로 시험한다. 판정 응답을 보류해 임시 큐에 쌓이는 동안 RTSP 시청자 두 명에게 프레임이 도착하는지 확인한다. 같은 동영상을 두 입력으로 등록해 두 채널 송출, 개별 중지, 마지막 터널과 마지막 제어 연결 종료 때의 전체 중지도 확인한다. 해당 시험이 시작한 저장 프로세스와 송출 프로세스를 번갈아 일시 중지하고 나머지 경로의 동작, 송출 종료 후 판정 결과 전송과 파일 쌍을 대조한다. `--stage input`과 `--stage audit`는 각 중간 병합 단계의 간이 시험이다.
+
+[컨테이너 시험](../tests/container.py)은 UID 1000으로 실행하는 Linux AMD64 호스트에서 위 시험 자료와 로컬 Docker 엔진을 사용한다. 임시 디렉터리를 결과 경로로 마운트해 재기동 후 기존 기록을 대조한다. 대기 파일 경로에 별도 마운트를 연결한 경우 판정이 시작되지 않고 호스트 파일이 보존되는지도 확인한다.
+
+```sh
+docker buildx build --platform linux/amd64 --load -t vision-gate:amd64 .
+python3 -B tests/container.py vision-gate:amd64 "$work/people.mp4" "$work/yunet.onnx"
+```
+
+실제 VLM은 [로컬 서버 환경변수](d315aop.md#vlm-접속-주소와-모델-id)를 설정한 뒤 짧은 영상과 장면에 맞는 YAML을 사용한다. 아래 명령은 송출 없이 판정하며 `--keep`에는 새 경로를 지정한다. **임시 시험 경로에 원본 사진이 남을 수 있다.** 장면·해상도와 저장 결과를 대조한 뒤 시험 자료를 관리한다.
+
+```sh
+python3 tests/integration.py "$INPUT/clip.mp4" --stage live \
+  --audit "$CONFIG/audit.yaml" --yunet "$CONFIG/yunet.onnx" --keep "$work/live"
+```
+
+실제 CPU 검출 시험은 위 모델에 더해 [scikit-image의 NASA 사진](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut)을 사용한다. 이 두 파일은 저장소나 배포 이미지에 포함하지 않는다.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/astronaut.png -o "$work/astronaut.png"
+echo "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5  $work/astronaut.png" | sha256sum -c -
+YUNET_TEST_DIR="$work" cargo test -p gate-yunet --release --locked -- --ignored
+```

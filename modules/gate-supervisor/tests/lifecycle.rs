@@ -428,9 +428,13 @@ fn supervisor_lifecycle() {
     rig.finish();
 
     let mut rig = Fixture::launch(root.clone(), "missing", false);
-    for _ in 0..6 {
+    for _ in 0..7 {
         rig.accept();
     }
+    assert_eq!(rig.configs["audit"]["cleanup_only"], true);
+    rig.recv("audit", "shutdown");
+    assert!(!rig.configs.contains_key("filter"));
+    assert!(!rig.configs.contains_key("vlm-client"));
     assert!(rig.configs.contains_key("storage"));
     assert_eq!(rig.configs["ingestside"]["audit"], false);
     assert_eq!(rig.configs["ingestfront"]["audit"], false);

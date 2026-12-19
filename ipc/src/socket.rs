@@ -1,5 +1,5 @@
 use crate::{Buffer, buffer::layout, contract::validate, invalid, response};
-use rustix::net::*;
+use rustix::{io::retry_on_intr, net::*};
 use serde_json::{Value, json};
 use socket2::{Domain, SockAddr, Socket as RawSocket, Type};
 use std::{
@@ -153,12 +153,14 @@ impl Socket {
         if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
             return Err(invalid("too many FDs"));
         }
-        let n = sendmsg(
-            &self.0,
-            &[IoSlice::new(bytes)],
-            &mut ancillary,
-            SendFlags::NOSIGNAL,
-        )?;
+        let n = retry_on_intr(|| {
+            sendmsg(
+                &self.0,
+                &[IoSlice::new(bytes)],
+                &mut ancillary,
+                SendFlags::NOSIGNAL,
+            )
+        })?;
         if n != bytes.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -169,12 +171,16 @@ impl Socket {
         let mut bytes = vec![0; MAX_PACKET];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
-        let result = recvmsg(
-            &self.0,
-            &mut [IoSliceMut::new(&mut bytes)],
-            &mut control,
-            RecvFlags::CMSG_CLOEXEC,
-        )?;
+        // Linux may interrupt a timed receive when a suspended worker
+        // resumes. EINTR is neither peer shutdown nor packet delivery.
+        let result = retry_on_intr(|| {
+            recvmsg(
+                &self.0,
+                &mut [IoSliceMut::new(&mut bytes)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            )
+        })?;
         // Take ownership before any error path, including truncated packets.
         let mut fds = Vec::new();
         for cmsg in control.drain() {
@@ -309,6 +315,33 @@ mod tests {
                 .flatten()
                 .any(|p| std::fs::read_link(p.path()).is_ok_and(|x| x == name))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_writable_or_short_memfd() -> io::Result<()> {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+        let (a, b) = Socket::pair()?;
+        let f = frame();
+        let (tag, size) = layout(&f, Original)?;
+        let bytes = serde_json::to_vec(&f)?;
+        for (length, sealed) in [(size, false), (size - 1, true)] {
+            let file = File::from(memfd_create(tag.as_str(), MemfdFlags::ALLOW_SEALING)?);
+            file.set_len(length as u64)?;
+            if sealed {
+                fcntl_add_seals(
+                    &file,
+                    SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
+                )?;
+            }
+            a.send_raw(&bytes, &[file.as_fd()])?;
+            assert_eq!(b.recv().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        let sealed = Buffer::new(&f, Original, &[0; 16])?;
+        use std::os::unix::fs::FileExt;
+        assert!(sealed.file.write_at(&[1], 0).is_err());
+        assert!(sealed.file.set_len(1).is_err());
+        assert!(sealed.file.set_len(32).is_err());
         Ok(())
     }
 

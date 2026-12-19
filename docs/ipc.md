@@ -143,9 +143,9 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 | 대상 | configure 필드 |
 | --- | --- |
 | control | `sources`는 등록된 ID 문자열 배열 |
-| ingest | `source_id`, `kind`, `adapter`, `endpoint`, `audit`(불리언). 판정 경로가 준비된 경우만 `audit:true`로 배정하고 ready 직후 audit 구독을 보낸다. 이 경우 첫 구독을 받은 뒤 디코딩한다. |
+| ingest | `source_id`, `kind`, `adapter`, `endpoint`, `audit`(불리언). 판정 소스에만 `audit:true`를 지정한다. 이 입력은 ready 후 첫 audit 구독 또는 구독 해제 통지를 받고 디코딩을 시작한다. 판정 준비에 실패하면 일단 구독 해제를 알리고, 복구 시 입력을 다시 열지 않고 구독한다. |
 | filter | `source_id`, `listen`, `audit_socket` |
-| audit | `source_id`, `listen`, `vlm_socket`, `storage_socket` |
+| audit | `source_id`, `listen`, `vlm_socket`, `storage_socket`. 판정 소스를 지정하지 못했으면 `cleanup_only:true`만 보낸다. 이 경우 이전 임시 파일만 정리하고 `ready`를 알린 뒤 `shutdown`을 받는다. |
 | vlm-client, yunet | `listen` |
 | storage | `listen`, `yunet_socket` |
 | stream | 시작과 변경 모두 `source_id`, `listen`, `yunet_socket`, `generation`, `long_edge_px`, `bitrate_bps`, `fps`. 게시 경로는 /와 소스 ID를 연결한다. |

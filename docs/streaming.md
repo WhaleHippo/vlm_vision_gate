@@ -78,7 +78,7 @@ sources:
 아래는 [터널 등록 방식](#ssh-터널-종료-감지안)을 호스트에 구성한 뒤 사용할 예시다. `operator@d315aop`를 제어 포트로 포워딩할 수 있는 전용 계정과 실제 호스트명으로 바꾼다. `stream-tunnel`은 클라이언트의 요청 이름 예시이며 실제로 실행할 명령은 호스트의 `ForceCommand` 설정으로 고정한다.
 
 ```sh
-ssh -T -S none -o ExitOnForwardFailure=yes \
+while printf '1\n'; do sleep 5; done | ssh -T -S none -o ExitOnForwardFailure=yes \
   -L 127.0.0.1:18555:127.0.0.1:8555 \
   -L 127.0.0.1:18554:127.0.0.1:8554 operator@d315aop stream-tunnel
 ```
@@ -118,6 +118,8 @@ OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로
 2. 전용 계정에 [`ForceCommand`](https://man.openbsd.org/sshd_config#ForceCommand)를 설정해 호스트의 등록 명령을 실행한다. 이 명령은 세션이 살아 있는 동안 `gate-supervisor`의 전용 Unix 소켓에 연결을 유지한다. [`-S none`](https://man.openbsd.org/ssh.1#S)으로 SSH 연결 공유를 끄고, 원격 명령을 생략하는 [`-N`](https://man.openbsd.org/ssh.1#N)으로 접속하면 이 방식의 등록 명령이 실행되지 않는다.
 3. 호스트의 [`ClientAliveInterval`과 `ClientAliveCountMax`](https://man.openbsd.org/sshd_config.5#ClientAliveInterval)로 SSH 응답을 확인한다. 실제 감지 시간은 확인 주기에 따라 달라질 수 있어 [SSH 연동 시험에서 30초 종료 조건을 확인한다](d315aop.md#기능별-확인-항목).
 4. `gate-supervisor`는 등록된 터널 ID별로 종료를 처리한다. 마지막 터널의 종료가 확인되면 추가 대기 없이 시작·복구 중인 작업까지 중지한다. 새 터널이 열려도 이전 송출을 자동 재개하지 않는다.
+
+[호스트 등록 명령](../deploy/stream-tunnel)은 SSH의 표준 입력으로 들어온 신호를 전용 소켓으로 전달한다. 이 구현에서는 5초마다 클라이언트가 보낸 신호로 세션의 응답을 확인한다. 30초간 신호가 없으면 등록이 만료된다.
 
 이 방식은 SSH 세션을 관찰한다. 클라이언트가 세션을 남겨 두고 로컬 포워딩만 해제하면 호스트에서 이를 확인할 수 없다. 포워딩 설정 실패나 마지막 포워딩 해제 시 외부 프로그램도 해당 세션을 종료해야 한다.
 

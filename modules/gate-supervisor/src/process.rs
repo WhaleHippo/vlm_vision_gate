@@ -106,6 +106,10 @@ impl Worker {
         if *node != Vlm {
             cmd.env_remove("VLM_API_KEY");
         }
+        if env::var_os("GATE_CONTAINER").is_some() {
+            // The host test fixture must never bypass the image's mount check.
+            cmd.env_remove("GATE_TEST_STORAGE_DIR");
+        }
         if !matches!(node, Stream(_)) {
             cmd.env_remove("GATE_PUBLISH_PASSWORD");
         }
