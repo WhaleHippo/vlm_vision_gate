@@ -16,7 +16,8 @@
 | `image.webp`와 `result.json` 저장 예시, 사진별 얼굴 블러와 보관 기간 변경 | [판정 결과와 사진 보관](storage.md) |
 | 내부망에서 TCP로 직접 접속해 새로 저장된 JSON과 무손실 WebP를 한 쌍으로 받는 방법 | [TCP 판정 결과 수신](storage.md#tcp-판정-결과-수신) |
 | 프로세스 간 소켓, 프레임 식별과 메모리 수명 | [프로세스 간 통신](ipc.md) |
-| BSP 버전 확인, 단일 Dockerfile, 크로스 컴파일과 실기기 시험 | [D315AOP 배포와 검증](d315aop.md) |
+| 내려받은 동영상으로 프레임 선별, 로컬 VLM 판정과 저장 결과 확인 | [동영상 판정 시험](d315aop.md#동영상으로-판정-기능-확인) |
+| BSP 버전 확인, 단일 Dockerfile, 크로스 컴파일과 장치별 확인 항목 | [D315AOP 배포와 검증](d315aop.md) |
 | 사용자 결정, 설계 제안, 구현 전에 답할 질문 | [결정 기록](decisions.md) |
 
 [카메라와 비디오 설정 예시](streaming.md#카메라와-비디오-설정-예시)에서 `AUDIT_SOURCE_ID=front`로 기동하면 `front`만 판정한다. [통신](ipc.md), [판정](audit.md), [저장](storage.md) 예시는 같은 카메라의 42번 프레임을 사용한다.

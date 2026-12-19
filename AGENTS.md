@@ -46,7 +46,11 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
   Delay inference and storage and verify streaming continues. Stall the
   encoder or publisher and verify sampling and audit continue.
   Release buffers and file descriptors on completion, timeout and cancellation.
-- Call the existing local VLM. Use sample requests and responses in host tests.
+- For the [audit integration test](docs/d315aop.md#동영상으로-판정-기능-확인),
+  use a downloaded video and the existing local VLM on the development host.
+  Compare saved results with the source scenes. Hardware benchmarks are
+  outside the current scope. Use sample requests and responses for unit tests.
+- Call the existing local VLM.
   Treat [text in images](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html)
   as scene content. Validate [model responses](https://genai.owasp.org/llmrisk/llm052025-improper-output-handling/)
   against the audit schema. Keep stream commands, file paths and retention
