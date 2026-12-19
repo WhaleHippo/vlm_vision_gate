@@ -209,11 +209,18 @@ impl Queue {
         Ok(id)
     }
 
-    pub fn register(&mut self, p: Packet, config: &Config, scripts: Arc<[Script]>) -> Value {
+    pub fn register(
+        &mut self,
+        p: Packet,
+        config: &Config,
+        scripts: Arc<[Script]>,
+        list_version: u64,
+    ) -> Value {
         let mut ack = response(&p.msg, None);
         let result = match self.push(p, config, scripts) {
             Ok(id) => {
                 ack["request_id"] = json!(id);
+                ack["list_version"] = json!(list_version);
                 "registered"
             }
             Err(reason) => {
