@@ -184,7 +184,10 @@ mod tests {
         assert!(cmd.public_result(&msg).is_none());
         let clear = AuditCommand::QueueClear {};
         assert!(clear.public_result(&msg).is_none());
-        assert_eq!(clear.public_result(&json!({"ok":false,"error":"spool_cleanup_failed","cleared_frames":2,"management_id":"12"})),Some(json!({"ok":false,"error":"spool_cleanup_failed","cleared_frames":2})));
+        let failure = json!({"ok":false,"error":"spool_cleanup_failed","cleared_frames":2});
+        let mut private = failure.clone();
+        private["management_id"] = json!("12");
+        assert_eq!(clear.public_result(&private), Some(failure));
         for invalid in [
             json!({"type":"audit_command","audit":cmd}),
             json!({"type":"audit_command","management_id":"8","audit":{"op":"audit_list","source_id":"side"}}),
@@ -195,5 +198,20 @@ mod tests {
         a.send_msg(&json!({"type":"audit_changed","list_version":1}))
             .unwrap();
         assert!(b.recv().unwrap().buffers.is_empty());
+    }
+
+    #[test]
+    fn enqueue_ack_preserves_the_applied_list_version() {
+        let (a, b) = Socket::pair().unwrap();
+        let req = json!({"type":"enqueue","source_id":"clip","session_id":"1","frame_id":3});
+        let mut ack = response(&req, None);
+        ack["request_id"] = json!("req-1");
+        ack["list_version"] = json!("2");
+        assert!(a.send_msg(&ack).is_err());
+        ack["list_version"] = json!(2);
+        a.send_msg(&ack).unwrap();
+        let reply = b.recv().unwrap().msg;
+        assert!(matches_response(&req, &reply));
+        assert_eq!(reply["list_version"], 2);
     }
 }

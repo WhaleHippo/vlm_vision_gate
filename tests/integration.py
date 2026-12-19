@@ -72,6 +72,8 @@ class Model(http.server.BaseHTTPRequestHandler):
         try:
             self.server.calls += 1
             index = self.server.calls
+            if hasattr(self.server, "observe"):
+                self.server.observe(parts[0]["text"], data)
             if index == 1:
                 assert self.server.release.wait(15)
             answer = json.dumps({"verdict": "unknown", "reason": f"sample-{index}"})
@@ -346,7 +348,8 @@ def run(args, work):
             GATE_CONTROL_ADDR=f"{HOST}:{ports[0]}", GATE_RTSP_ADDR=f"{HOST}:{ports[1]}",
             GATE_RESULT_ADDR=f"{HOST}:{ports[2]}", GATE_TEST_STORAGE_DIR=str(storage),
             GATE_PUBLISH_USER="publisher", GATE_PUBLISH_PASSWORD=secrets.token_hex(16),
-            AUDIT_SPOOL_DIR=str(work / "spool"), AUDIT_SOURCE_ID="clip",
+            AUDIT_SPOOL_DIR=str(work / "spool"), AUDIT_STATE_DIR=str(work / "state"),
+            AUDIT_SOURCE_ID="clip",
             AUDIT_QUEUE_MAX_ITEMS="16", AUDIT_QUEUE_MAX_BYTES="134217728",
             AUDIT_QUEUE_MEMORY_BYTES="1", VLM_TIMEOUT_SECONDS="30",
             VLM_MODEL_ID="test", VLM_BASE_URL=f"http://{HOST}:{server.server_port}/v1",

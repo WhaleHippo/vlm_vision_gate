@@ -105,6 +105,13 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
             return Err(invalid("missing identifier"));
         }
     }
+    // Older v1 nodes may omit the applied list version. When present it must
+    // be a counter, just like the audit_changed notification.
+    if matches!(ty, "ready" | "enqueue_result")
+        && msg.get("list_version").is_some_and(|v| !v.is_u64())
+    {
+        return Err(invalid("invalid list_version"));
+    }
     if ty == "audit_command" || (ty == "command" && msg.get("audit").is_some()) {
         if msg.get("source_id").is_some() || msg.get("op").is_some() {
             return Err(invalid("ambiguous management command"));
