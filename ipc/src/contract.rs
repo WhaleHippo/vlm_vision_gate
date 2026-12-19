@@ -60,12 +60,23 @@ fn text(msg: &Value, key: &str) -> bool {
     msg[key].as_str().is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Session IDs are decimal CLOCK_MONOTONIC nanoseconds. Parsing alone accepts '+'.
+pub fn valid_session_id(id: &str) -> bool {
+    id.len() <= 64 && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok()
+}
+
 pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
     let ty = msg["type"]
         .as_str()
         .ok_or_else(|| invalid("missing type"))?;
     if msg["version"].as_u64() != Some(1) {
         return Err(invalid("unsupported version"));
+    }
+    // input_state can precede the first decoded frame, before a session exists.
+    if let Some(id) = msg.get("session_id")
+        && !id.as_str().is_some_and(valid_session_id)
+    {
+        return Err(invalid("invalid session_id"));
     }
     let ids: &[&str] = match ty {
         "configure" | "ready" | "shutdown" | "stopped" | "detector_reset" => &[],

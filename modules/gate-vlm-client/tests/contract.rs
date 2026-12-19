@@ -162,7 +162,7 @@ fn infer(peer: &Socket, id: &str, timeout: u64) -> Value {
 fn infer_with_notice(peer: &Socket, id: &str, timeout: u64, notify: bool) -> Value {
     let mut msg = json!({
         "type":"infer", "request_id":id, "prompt":PROMPT, "timeout_seconds":timeout,
-        "source_id":"front", "session_id":"session", "frame_id":10, "pts_ns":null
+        "source_id":"front", "session_id":"1", "frame_id":10, "pts_ns":null
     });
     if notify {
         msg["notify_start"] = json!(true);
@@ -393,6 +393,32 @@ fn authentication_failures_and_redirects_never_resend() {
 }
 
 #[test]
+fn slow_connect_times_out_before_the_global_deadline() {
+    let node = Node::launch(|_| {}, true);
+    let peer = node.connect();
+    // Linux permits one queued connection at backlog zero. Keep that
+    // connection open so the next handshake stalls entirely on loopback.
+    rustix::net::listen(&node.http, 0).unwrap();
+    let queued = TcpStream::connect(node.http.local_addr().unwrap()).unwrap();
+    let start = Instant::now();
+    let msg = infer(&peer, "connect", 30);
+    assert_eq!(peer.recv().unwrap().msg, response(&msg, Some("timeout")));
+    assert!((Duration::from_millis(900)..WAIT).contains(&start.elapsed()));
+    let (_, addr) = node.http.accept().unwrap();
+    assert_eq!(addr, queued.local_addr().unwrap());
+    drop(queued);
+    let next = infer(&peer, "next", 30);
+    reply(
+        node.request().0,
+        "200 OK",
+        &answer(false, ANSWER).to_string(),
+    )
+    .unwrap();
+    expect_answer(&peer, &next);
+    node.stop();
+}
+
+#[test]
 fn connection_refusal_fails_one_request_and_the_next_can_connect() {
     // Reserve a port on an outgoing connection so nothing can listen on
     // the configured address while the first request is in flight.
@@ -548,6 +574,56 @@ fn incomplete_refused_missing_and_oversized_answers_do_not_block_the_next_reques
 }
 
 #[test]
+fn http_body_and_serialized_infer_result_have_independent_size_limits() {
+    const HTTP_LIMIT: usize = 1024 * 1024;
+    let node = Node::launch(|_| {}, true);
+    let peer = node.connect();
+    let mut body = answer(false, ANSWER);
+    body["metadata"] = json!("");
+    body["metadata"] = json!("x".repeat(HTTP_LIMIT - body.to_string().len()));
+    for extra in ["", " "] {
+        let msg = infer(&peer, "http", 5);
+        let content = format!("{body}{extra}");
+        assert_eq!(content.len(), HTTP_LIMIT + extra.len());
+        reply(node.request().0, "200 OK", &content).unwrap();
+        if extra.is_empty() {
+            expect_answer(&peer, &msg);
+        } else {
+            assert_eq!(
+                peer.recv().unwrap().msg,
+                response(&msg, Some("response_too_large"))
+            );
+        }
+    }
+
+    // The answer alone fits. Escaping and the request envelope count toward IPC.
+    for extra in 0..=1 {
+        let msg = infer(&peer, "ipc", 5);
+        let mut expected = response(&msg, None);
+        expected["text"] = json!(ANSWER);
+        let text = format!(
+            "{}{}",
+            ANSWER,
+            " ".repeat(MAX_PACKET + extra - expected.to_string().len())
+        );
+        assert!(text.len() < MAX_PACKET);
+        expected["text"] = json!(text);
+        assert_eq!(expected.to_string().len(), MAX_PACKET + extra);
+        reply(
+            node.request().0,
+            "200 OK",
+            &answer(false, &text).to_string(),
+        )
+        .unwrap();
+        if extra == 1 {
+            expected = response(&msg, Some("response_too_large"));
+        }
+        assert_eq!(peer.recv().unwrap().msg, expected);
+    }
+    node.stop();
+}
+
+#[test]
 fn late_body_cannot_satisfy_a_second_request() {
     for responses in [false, true] {
         let node = Node::launch(
@@ -600,7 +676,7 @@ fn missing_frame_fd_is_rejected_before_http_and_a_new_peer_can_infer() {
     let malformed = node.connect();
     let msg = json!({
         "version":1, "type":"infer", "request_id":"missing", "prompt":PROMPT,
-        "timeout_seconds":30, "source_id":"front", "session_id":"s1",
+        "timeout_seconds":30, "source_id":"front", "session_id":"1",
         "frame_id":1, "pts_ns":null, "pixel_format":"RGB8", "stride_bytes":6,
         "width":2, "height":2, "size_bytes":12
     });

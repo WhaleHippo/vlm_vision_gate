@@ -151,6 +151,7 @@ mod tests {
             routes: routes.clone(),
             control,
             source: "test".into(),
+            audit: true,
             layout: None,
             session: 0,
             id: 0,
@@ -216,6 +217,25 @@ mod tests {
                 assert_eq!(pkt.msg["height"], 4);
                 assert_eq!(pkt.msg["stride_bytes"], 6);
                 assert_eq!(pkt.buffers[0].bytes(), pixels);
+            }
+            // WebP limits apply only to storage. Preserve the full RGB image
+            // and deliver it on both routes at and beyond each axis limit.
+            for side in [16_384, 16_385] {
+                for (width, height) in [(side, 2), (2, side)] {
+                    let stride = width as usize * 3;
+                    let pixels = vec![63; stride * height as usize];
+                    let (layout, _) = unpack((width, height), *b"RGB3", stride, &pixels).unwrap();
+                    input.deliver(layout, &pixels, None).unwrap();
+                    let ready = state.recv().unwrap().msg;
+                    assert_eq!(ready["state"], "ready");
+                    for s in [&audit, &stream] {
+                        let pkt = s.recv().unwrap();
+                        assert_eq!(pkt.msg["session_id"], ready["session_id"]);
+                        assert_eq!(pkt.msg["width"], width);
+                        assert_eq!(pkt.msg["height"], height);
+                        assert_eq!(pkt.buffers[0].bytes(), pixels);
+                    }
+                }
             }
         });
         assert!(fd_count() <= initial);

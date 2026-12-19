@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     io,
     path::Path,
-    sync::OnceLock,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -17,10 +17,29 @@ use std::{
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
 const IPC_GRACE: Duration = Duration::from_millis(500);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+const CANCELLED: &str = "infer_cancelled";
 const POLL: Duration = Duration::from_millis(30);
 const STORE_ITEMS: usize = 8;
 const STORE_BYTES: usize = 128 * 1024 * 1024;
 const STORE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub struct Shutdown {
+    deadline: Mutex<Option<Instant>>,
+}
+
+impl Shutdown {
+    pub fn begin(&self) {
+        *self.deadline.lock().unwrap() = Some(Instant::now() + SHUTDOWN_GRACE);
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .lock()
+            .unwrap()
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,20 +164,29 @@ fn infer(
     query: &Value,
     image: &Buffer,
     storage: &mut Storage,
-    stop: &OnceLock<Instant>,
+    stop: &Shutdown,
 ) -> Result<Verdict, &'static str> {
-    let socket = Socket::connect(&config.routes.vlm_socket).map_err(|_| "infer_unavailable")?;
-    socket
-        .set_write_timeout(Some(POLL))
-        .and_then(|()| socket.send(query, &[image]))
-        .map_err(|_| "infer_send_failed")?;
+    // Serialize dispatch with shutdown, never the wait for the VLM response.
+    let socket = {
+        let deadline = stop.deadline.lock().unwrap();
+        if deadline.is_some() {
+            return Err(CANCELLED);
+        }
+        let socket = Socket::connect(&config.routes.vlm_socket).map_err(|_| "infer_unavailable")?;
+        socket
+            .set_write_timeout(Some(POLL))
+            .and_then(|()| socket.send(query, &[image]))
+            .map_err(|_| "infer_send_failed")?;
+        socket
+    };
     let sent = Instant::now();
     let mut started = None;
     loop {
-        if stop.get().is_some_and(|s| s.elapsed() >= SHUTDOWN_GRACE) {
-            return Err("infer_cancelled");
-        }
         storage.poll();
+        let wait = stop.remaining().unwrap_or(POLL).min(POLL);
+        if wait.is_zero() {
+            return Err(CANCELLED);
+        }
         let (start, watchdog) = match started {
             Some(at) => (at, config.timeout + IPC_GRACE),
             None => (sent, PREPARE_TIMEOUT),
@@ -172,9 +200,13 @@ fn infer(
             });
         }
         socket
-            .set_read_timeout(Some(remaining.min(POLL)))
+            .set_read_timeout(Some(remaining.min(wait)))
             .map_err(|_| "infer_socket_failed")?;
-        match socket.recv() {
+        let packet = socket.recv();
+        if stop.remaining() == Some(Duration::ZERO) {
+            return Err(CANCELLED);
+        }
+        match packet {
             Ok(p) if p.msg["type"] == "infer_started" => {
                 if p.msg["request_id"] == query["request_id"] && started.is_none() {
                     started = Some(Instant::now());
@@ -196,9 +228,9 @@ fn infer(
     }
 }
 
-pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
+pub fn run(config: &Config, jobs: Worker, stop: &Shutdown) {
     let mut storage = Storage::default();
-    'frames: while stop.get().is_none() {
+    'frames: while stop.remaining().is_none() {
         storage.poll();
         let Some(Job {
             msg,
@@ -216,9 +248,6 @@ pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
         query["notify_start"] = json!(true);
         let mut results = Vec::with_capacity(scripts.len());
         for (index, script) in scripts.iter().enumerate() {
-            if stop.get().is_some() {
-                break 'frames;
-            }
             if index != 0 {
                 query["request_id"] = json!(format!("{first_id}-{}", index + 1));
             }
@@ -234,7 +263,11 @@ pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
                 start.elapsed().as_millis(),
                 answer.as_ref().err().copied().unwrap_or("validated")
             );
-            let Ok(answer) = answer else { continue };
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(CANCELLED) => break 'frames,
+                Err(_) => continue,
+            };
             results.push(json!({
                 "request_id": query["request_id"],
                 "audit_id": script.id,
@@ -244,9 +277,8 @@ pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
                 "reason": answer.reason,
             }));
         }
-        if stop.get().is_some() {
-            break;
-        }
+        // All calls finished, including errors. A shutdown during the last
+        // call must not discard the frame's valid results.
         if !results.is_empty()
             && let Err(reason) =
                 storage.submit(&config.routes.storage_socket, &msg, &original, &results)
@@ -255,10 +287,12 @@ pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
         }
     }
     drop(jobs);
-    while !storage.0.is_empty() && stop.get().is_some_and(|s| s.elapsed() < SHUTDOWN_GRACE) {
+    while !storage.0.is_empty()
+        && let Some(remaining) = stop.remaining().filter(|d| !d.is_zero())
+    {
         storage.poll();
         if !storage.0.is_empty() {
-            std::thread::sleep(POLL);
+            std::thread::sleep(POLL.min(remaining));
         }
     }
     for pending in storage.0 {

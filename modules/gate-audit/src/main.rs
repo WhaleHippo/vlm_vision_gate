@@ -8,12 +8,7 @@ use catalog::Catalog;
 use config::Config;
 use gate_ipc::{AuditCommand, Listener, Socket, response};
 use serde_json::{Value, json};
-use std::{
-    io,
-    sync::OnceLock,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{io, thread, time::Duration};
 
 fn manage(msg: &Value, catalog: &mut Catalog, queue: &mut queue::Queue) -> io::Result<Value> {
     let command: AuditCommand = serde_json::from_value(msg["audit"].clone())?;
@@ -126,7 +121,7 @@ fn main() -> io::Result<()> {
         let _ = management.send_msg(&response(&msg, Some("invalid_config")));
     })?;
     let (mut queue, jobs) = queue::channel();
-    let stop = OnceLock::new();
+    let stop = worker::Shutdown::default();
     management.set_nonblocking(true)?;
     let mut ready = response(&msg, None);
     ready["list_version"] = json!(catalog.version());
@@ -141,7 +136,7 @@ fn main() -> io::Result<()> {
             &mut queue,
             &worker,
         );
-        let _ = stop.set(Instant::now());
+        stop.begin();
         drop(queue);
         result
     })?;

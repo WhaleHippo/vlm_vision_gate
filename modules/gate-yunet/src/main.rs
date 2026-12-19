@@ -10,6 +10,7 @@ use std::{
     process::ExitCode,
     sync::{
         Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
@@ -22,10 +23,50 @@ const MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_JOBS: usize = 5;
 const MAX_CLIENTS: usize = 64;
 
+// Only the IPC thread admits work. Either thread can release it, including
+// on cancellation or a detector panic.
+struct Reservation {
+    used: Arc<AtomicUsize>,
+    amount: usize,
+}
+
+impl Reservation {
+    fn new(used: &Arc<AtomicUsize>, amount: usize) -> Self {
+        used.fetch_add(amount, Ordering::Relaxed);
+        Self {
+            used: Arc::clone(used),
+            amount,
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.amount, Ordering::Relaxed);
+    }
+}
+
+struct Frame {
+    packet: Packet,
+    // Drop the FD and mapping before returning the byte budget.
+    _bytes: Reservation,
+    slot: Arc<Reservation>,
+}
+
 struct Job {
-    packet: Weak<Packet>,
+    frame: Weak<Frame>,
     deadline: u64,
     result: SyncSender<Detection>,
+}
+
+impl Job {
+    fn start(&self) -> Option<(Arc<Frame>, Arc<Reservation>)> {
+        // Cancellation releases queued frames immediately. Once started, a
+        // job still owns a slot after the detector releases the original.
+        let frame = self.frame.upgrade()?;
+        let slot = Arc::clone(&frame.slot);
+        Some((frame, slot))
+    }
 }
 
 fn worker(path: &Path, jobs: Receiver<Job>) {
@@ -33,9 +74,7 @@ fn worker(path: &Path, jobs: Receiver<Job>) {
         .ok()
         .and_then(Result::ok);
     for job in jobs {
-        // Disconnect, shutdown and expiry drop the only strong reference
-        // to a queued packet, releasing its mapping even before dequeue.
-        let Some(packet) = job.packet.upgrade() else {
+        let Some((frame, _slot)) = job.start() else {
             continue;
         };
         let answer = catch_unwind(AssertUnwindSafe(|| {
@@ -45,7 +84,7 @@ fn worker(path: &Path, jobs: Receiver<Job>) {
             if detector.is_none() {
                 detector = Some(Detector::load(path)?);
             }
-            detector.as_ref().unwrap().detect(packet, job.deadline)
+            detector.as_ref().unwrap().detect(frame, job.deadline)
         }))
         .unwrap_or(Err("inference_failed"));
         if matches!(answer, Err("inference_failed" | "invalid_output")) {
@@ -57,7 +96,7 @@ fn worker(path: &Path, jobs: Receiver<Job>) {
 
 struct Pending {
     client: Weak<Socket>,
-    packet: Arc<Packet>,
+    frame: Arc<Frame>,
     started: u64,
     deadline: u64,
     result: Receiver<Detection>,
@@ -66,6 +105,8 @@ struct Pending {
 struct Queue {
     jobs: SyncSender<Job>,
     pending: Vec<Pending>,
+    bytes: Arc<AtomicUsize>,
+    slots: Arc<AtomicUsize>,
 }
 
 fn reply(socket: &Socket, request: &Value, started: u64, answer: Detection) -> io::Result<()> {
@@ -99,6 +140,8 @@ impl Queue {
             Self {
                 jobs,
                 pending: Vec::new(),
+                bytes: Arc::default(),
+                slots: Arc::default(),
             },
             rx,
         )
@@ -115,26 +158,27 @@ impl Queue {
         if size > MAX_BYTES {
             return reject("frame_too_large");
         }
-        let used: usize = self
-            .pending
-            .iter()
-            .map(|p| p.packet.buffers[0].bytes().len())
-            .sum();
-        if self.pending.len() == MAX_JOBS || used + size > MAX_BYTES {
+        if self.slots.load(Ordering::Relaxed) >= MAX_JOBS
+            || self.bytes.load(Ordering::Relaxed) + size > MAX_BYTES
+        {
             return reject("queue_full");
         }
 
-        let packet = Arc::new(packet);
+        let frame = Arc::new(Frame {
+            packet,
+            _bytes: Reservation::new(&self.bytes, size),
+            slot: Arc::new(Reservation::new(&self.slots, 1)),
+        });
         let (tx, result) = mpsc::sync_channel(1);
         let job = Job {
-            packet: Arc::downgrade(&packet),
+            frame: Arc::downgrade(&frame),
             deadline,
             result: tx,
         };
         match self.jobs.try_send(job) {
             Ok(()) => self.pending.push(Pending {
                 client: Arc::downgrade(client),
-                packet,
+                frame,
                 started,
                 deadline,
                 result,
@@ -144,7 +188,7 @@ impl Queue {
                     TrySendError::Full(_) => "queue_full",
                     TrySendError::Disconnected(_) => "worker_unavailable",
                 };
-                reply(client, &packet.msg, started, Err(error))?;
+                reply(client, &frame.packet.msg, started, Err(error))?;
             }
         }
         Ok(())
@@ -164,7 +208,7 @@ impl Queue {
                     Err(TryRecvError::Empty) => return true,
                 }
             };
-            if reply(&client, &pending.packet.msg, pending.started, answer).is_err() {
+            if reply(&client, &pending.frame.packet.msg, pending.started, answer).is_err() {
                 let _ = client.shutdown();
             }
             false
@@ -289,6 +333,43 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_worker_releases_original_and_execution_slot_separately() {
+        let (mut queue, jobs) = Queue::new();
+        let (_, first) = Socket::pair().unwrap();
+        let first = Arc::new(first);
+        // Leave room for one tiny frame without allocating hundreds of MiB.
+        let reserved = Reservation::new(&queue.bytes, MAX_BYTES - 3);
+        queue.submit(&first, packet(0)).unwrap();
+        let job = jobs.recv().unwrap();
+        let (frame, running) = job.start().unwrap();
+        drop(first);
+        queue.flush();
+        assert!(queue.pending.is_empty());
+
+        let (client, server) = Socket::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let server = Arc::new(server);
+        queue.submit(&server, packet(1)).unwrap();
+        assert_eq!(client.recv().unwrap().msg["error"], "queue_full");
+        // The worker has now prepared the tensor and no longer needs the FD.
+        drop(frame);
+        assert!(job.frame.upgrade().is_none());
+        queue.submit(&server, packet(2)).unwrap();
+        assert_eq!(queue.pending.len(), 1);
+        drop(reserved);
+        for n in 2..MAX_JOBS {
+            queue.submit(&server, packet(n + 1)).unwrap();
+        }
+        queue.submit(&server, packet(6)).unwrap();
+        assert_eq!(client.recv().unwrap().msg["error"], "queue_full");
+        assert_eq!(queue.pending.len(), MAX_JOBS - 1);
+        drop(running);
+        queue.submit(&server, packet(7)).unwrap();
+        assert_eq!(queue.pending.len(), MAX_JOBS);
+        assert_eq!(queue.bytes.load(Ordering::Relaxed), 3 * MAX_JOBS);
+    }
+
+    #[test]
     fn blocked_worker_is_bounded_and_cancellation_releases_queued_buffers() {
         let (mut queue, jobs) = Queue::new();
         let (client, server) = Socket::pair().unwrap();
@@ -307,10 +388,12 @@ mod tests {
         queue.pending[0].deadline = 0;
         queue.flush();
         assert_eq!(client.recv().unwrap().msg["error"], "deadline_exceeded");
-        assert!(job.packet.upgrade().is_none());
+        assert!(job.frame.upgrade().is_none());
         drop(server);
         queue.flush();
         assert!(queue.pending.is_empty());
-        assert!(jobs.try_iter().all(|j| j.packet.upgrade().is_none()));
+        assert!(jobs.try_iter().all(|j| j.frame.upgrade().is_none()));
+        assert_eq!(queue.slots.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.bytes.load(Ordering::Relaxed), 0);
     }
 }

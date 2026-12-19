@@ -100,8 +100,24 @@ impl AuditManagement {
         });
     }
 
-    pub fn observe_version(&mut self, pool: &Pool, version: u64) {
-        if self.list_version.replace(version) != Some(version) && pool.ready(&Filter) {
+    pub fn restored(&mut self, pool: &mut Pool, version: u64) {
+        if self.list_version.is_some_and(|old| version < old) {
+            // Only a new audit process can roll back the counter. Restart the
+            // filter before resubscribing so no pending ACK or baseline from
+            // the old catalog can survive the rollback.
+            pool.stop(&Filter);
+            self.list_version = Some(version);
+        } else {
+            self.observe_version(pool, version);
+        }
+    }
+
+    fn observe_version(&mut self, pool: &Pool, version: u64) {
+        if self.list_version.is_some_and(|old| version <= old) {
+            return;
+        }
+        self.list_version = Some(version);
+        if pool.ready(&Filter) {
             pool.send(
                 &Filter,
                 &json!({"type":"audit_changed","list_version":version}),

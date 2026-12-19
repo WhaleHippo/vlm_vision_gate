@@ -8,6 +8,7 @@ use rustix::{
     fs::{self, AtFlags, Dir, Mode, OFlags, RenameFlags, ResolveFlags},
     io::Errno,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     fs::{File, Metadata},
@@ -15,9 +16,11 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::SystemTime,
 };
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
+const OWNER: &str = ".gate-owner-v1";
 const IMAGE: &str = "image.webp";
 const RESULT: &str = "result.json";
 const WRITING: &str = ".gate-writing-";
@@ -62,20 +65,82 @@ fn subdir(dir: &File, name: &str) -> io::Result<File> {
     open(dir, name, OFlags::DIRECTORY)
 }
 
-fn write_file(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let mut file = open(dir, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
+fn write_file(mut file: &File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()
 }
 
+// Hard links change ctime, so bind the write to the inode and to its birth
+// time when available. All of these paths are confined to the same mount.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct Identity {
+    inode: u64,
+    created: Option<SystemTime>,
+}
+
+impl Identity {
+    fn new(info: &Metadata) -> Self {
+        Self {
+            inode: info.ino(),
+            created: info.created().ok(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owner {
+    marker: String,
+    parent: u64,
+    stage: u64,
+    owner: Identity,
+    image: Identity,
+    result: Identity,
+}
+
+impl Owner {
+    fn verify(&self, parent: &File, marker: &str, stage: &File) -> io::Result<()> {
+        let invalid = io::ErrorKind::InvalidData;
+        if self.marker != marker
+            || self.parent != parent.metadata()?.ino()
+            || self.stage != stage.metadata()?.ino()
+            || self.stage != open(parent, marker, OFlags::DIRECTORY)?.metadata()?.ino()
+        {
+            return Err(invalid.into());
+        }
+        // Check every entry before unlinking anything, including the final
+        // WebP. A previous cleanup may already have removed one staged link.
+        for entry in Dir::read_from(stage)? {
+            let entry = entry?;
+            let name = entry.file_name().to_str().map_err(|_| invalid)?;
+            let expected = match name {
+                "." | ".." => continue,
+                OWNER => &self.owner,
+                IMAGE => &self.image,
+                RESULT => &self.result,
+                _ => return Err(invalid.into()),
+            };
+            if regular(stage, name)?.is_none_or(|info| Identity::new(&info) != *expected) {
+                return Err(invalid.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 fn remove_pending(parent: &File, name: &str, dir: &File) -> io::Result<()> {
-    for file in [IMAGE, RESULT] {
+    for file in [IMAGE, RESULT, OWNER] {
         match fs::unlinkat(dir, file, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => (),
             Err(e) => return Err(e.into()),
         }
     }
     Ok(fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?)
+}
+
+fn mark_published(file: &File, published: OffsetDateTime) -> io::Result<()> {
+    file.set_modified(published.into())?;
+    file.sync_all()
 }
 
 fn storage_error(e: io::Error) -> &'static str {
@@ -131,22 +196,32 @@ impl Archive {
         photo: Photo,
         delivery: &Delivery,
     ) -> Result<(), &'static str> {
+        self.save_with_clock(root, frame, photo, delivery, OffsetDateTime::now_utc)
+    }
+
+    fn save_with_clock(
+        &self,
+        root: &File,
+        frame: Frame,
+        photo: Photo,
+        delivery: &Delivery,
+        clock: impl Fn() -> OffsetDateTime,
+    ) -> Result<(), &'static str> {
         let (date, base) = frame.path().ok_or("time_failed")?;
         let _lock = self.mutation.lock().unwrap();
         let dir = subdir(root, &date).map_err(storage_error)?;
         let stem = available(&dir, &base).map_err(storage_error)?;
         let marker = format!("{WRITING}{stem}");
-        let stage = create_stage(&dir, &marker).map_err(storage_error)?;
+        let (stage, image, record, owner) = create_stage(&dir, &marker).map_err(storage_error)?;
 
-        // Keep the staged links until both final names exist. Recovery can
-        // then prove which WebP belongs to a write that stopped before JSON.
         let result = (|| {
-            write_file(&stage, IMAGE, &photo.webp).map_err(storage_error)?;
-            let json = frame.encode(photo.info)?;
-            write_file(&stage, RESULT, &json).map_err(storage_error)?;
-            stage.sync_all().map_err(storage_error)?;
+            write_file(&image, &photo.webp).map_err(storage_error)?;
             link(&stage, IMAGE, &dir, &format!("{stem}.webp")).map_err(storage_error)?;
             dir.sync_all().map_err(storage_error)?;
+            // Timestamp only after the photo is durable. The JSON's mtime
+            // below also covers a stall between serialization and publication.
+            let json = frame.encode(photo.info, clock())?;
+            write_file(&record, &json).map_err(storage_error)?;
             delivery
                 .commit(Pair::new(json, photo.webp), || {
                     link(&stage, RESULT, &dir, &format!("{stem}.json"))
@@ -156,12 +231,17 @@ impl Archive {
 
         // Once published, the pair is complete even if syncing the directory
         // fails. Leave the marker for recovery in that case.
-        let cleanup = if result.is_err() {
-            rollback_photo(&dir, &stage, &stem)
-        } else {
-            dir.sync_all()
-        }
-        .and_then(|_| remove_pending(&dir, &marker, &stage));
+        let cleanup = (|| {
+            if result.is_ok() {
+                mark_published(&record, clock())?;
+                dir.sync_all()?;
+            }
+            owner.verify(&dir, &marker, &stage)?;
+            if result.is_err() {
+                rollback_photo(&dir, &stage, &stem)?;
+            }
+            remove_pending(&dir, &marker, &stage)
+        })();
         if let Err(e) = cleanup {
             eprintln!("gate-storage cleanup_failed kind={:?}", e.kind());
         }
@@ -197,7 +277,17 @@ impl Archive {
                     name.strip_prefix(WRITING).filter(|s| valid_stem(s))
                 {
                     let _lock = self.mutation.lock().unwrap();
-                    recover_write(&dir, name, stem)
+                    match recover_write(&dir, name, stem) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            eprintln!("gate-storage recovery_skipped reason=write_active");
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            eprintln!("gate-storage recovery_skipped reason=unverified_ownership");
+                            continue;
+                        }
+                        result => result,
+                    }
                 } else if let Some((photo_id, stem)) = name
                     .strip_prefix(DELETING)
                     .and_then(|v| v.split_once('_'))
@@ -221,6 +311,9 @@ impl Archive {
                     if !record.matches(day, stem)
                         || !OffsetDateTime::parse(&record.saved_at, &Rfc3339)
                             .is_ok_and(|t| now - t >= period)
+                        || !identity
+                            .modified()
+                            .is_ok_and(|t| now - OffsetDateTime::from(t) >= period)
                     {
                         continue;
                     }
@@ -252,9 +345,48 @@ fn link(from: &File, old: &str, to: &File, new: &str) -> io::Result<()> {
     Ok(fs::linkat(from, old, to, new, AtFlags::empty())?)
 }
 
-fn create_stage(dir: &File, marker: &str) -> io::Result<File> {
+fn create_stage(dir: &File, marker: &str) -> io::Result<(File, File, File, Owner)> {
     fs::mkdirat(dir, marker, Mode::RWXU)?;
-    open(dir, marker, OFlags::DIRECTORY)
+    let stage = open(dir, marker, OFlags::DIRECTORY)?;
+    stage.try_lock()?;
+    let mut created = Vec::new();
+    let mut reserve = |name| -> io::Result<_> {
+        let file = open(&stage, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
+        let id = Identity::new(&file.metadata()?);
+        created.push((name, id));
+        Ok((file, id))
+    };
+    let setup = (|| {
+        let (photo, image) = reserve(IMAGE)?;
+        let (record, result) = reserve(RESULT)?;
+        let (manifest, owner) = reserve(OWNER)?;
+        let proof = Owner {
+            marker: marker.to_owned(),
+            parent: dir.metadata()?.ino(),
+            stage: stage.metadata()?.ino(),
+            owner,
+            image,
+            result,
+        };
+        write_file(&manifest, &serde_json::to_vec(&proof)?)?;
+        stage.sync_all()?;
+        dir.sync_all()?;
+        Ok((photo, record, proof))
+    })();
+    match setup {
+        Ok((photo, record, proof)) => Ok((stage, photo, record, proof)),
+        Err(error) => {
+            // A partial manifest cannot authorize cleanup. Use the identities
+            // captured when this attempt exclusively created each file.
+            for (name, id) in created {
+                if regular(&stage, name)?.is_some_and(|info| Identity::new(&info) == id) {
+                    fs::unlinkat(&stage, name, AtFlags::empty())?;
+                }
+            }
+            fs::unlinkat(dir, marker, AtFlags::REMOVEDIR)?;
+            Err(error)
+        }
+    }
 }
 
 fn available(dir: &File, base: &str) -> io::Result<String> {
@@ -388,7 +520,11 @@ fn expire(dir: &File, stem: &str, identity: &Metadata) -> io::Result<()> {
     let Some(photo) = regular(dir, &format!("{stem}.webp"))? else {
         return Ok(());
     };
-    if photo.len() == 0
+    // A writer or recovery may still be recording the completion time.
+    if !matches!(
+        fs::statat(dir, format!("{WRITING}{stem}"), AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    ) || photo.len() == 0
         || regular(dir, &json)?.is_none_or(|info| file_id(&info) != file_id(identity))
     {
         return Ok(());
@@ -414,17 +550,27 @@ fn finish_delete(dir: &File, marker: &str, stem: &str, photo_id: &str) -> io::Re
 
 fn recover_write(dir: &File, marker: &str, stem: &str) -> io::Result<()> {
     let stage = open(dir, marker, OFlags::DIRECTORY)?;
-    for entry in Dir::read_from(&stage)? {
-        let entry = entry?;
-        match entry.file_name().to_str() {
-            Ok("." | "..") => (),
-            Ok(name @ (RESULT | IMAGE)) => {
-                regular(&stage, name)?;
-            }
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        }
+    stage.try_lock()?;
+    let invalid = io::ErrorKind::InvalidData;
+    let info = regular(&stage, OWNER)?.ok_or(invalid)?;
+    if info.len() > 1024 || info.nlink() != 1 {
+        return Err(invalid.into());
     }
-    if !linked(dir, &format!("{stem}.json"), &stage, RESULT)? {
+    let file = open(&stage, OWNER, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let owner: Owner = serde_json::from_reader(file.take(1025)).map_err(|_| invalid)?;
+    owner.verify(dir, marker, &stage)?;
+    let json = format!("{stem}.json");
+    if linked(dir, &json, &stage, RESULT)? {
+        // If a crash intervened between linking and marking the result, the
+        // link's ctime is at least as late as publication.
+        let record = open(&stage, RESULT, OFlags::RDONLY)?;
+        let info = record.metadata()?;
+        let linked_at = OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(info.ctime()) * 1_000_000_000 + i128::from(info.ctime_nsec()),
+        )
+        .map_err(|_| invalid)?;
+        mark_published(&record, linked_at.max(info.modified()?.into()))?;
+    } else if regular(dir, &json)?.is_none() {
         rollback_photo(dir, &stage, stem)?;
     }
     remove_pending(dir, marker, &stage)
@@ -458,16 +604,21 @@ mod tests {
         format!("23-59-59.999_front_left_{n}")
     }
 
-    fn pair(day: &Path, n: u64, saved_at: OffsetDateTime) {
-        let record = serde_json::json!({
+    fn record(n: u64, saved_at: OffsetDateTime) -> serde_json::Value {
+        serde_json::json!({
             "source_id":"front_left", "session_id":"123", "frame_id":n,
             "received_at":"2026-12-19T23:59:59.999+09:00",
             "saved_at":saved_at.format(&Rfc3339).unwrap(),
             "results":[{"request_id":format!("r{n}"), "audit_id":"door", "revision":1,
                 "status":"ok", "verdict":"fail", "reason":"open"}],
             "image":{"width":2,"height":2,"face_status":"no_face"}
-        });
-        fs::write(day.join(format!("{}.json", stem(n))), record.to_string()).unwrap();
+        })
+    }
+
+    fn pair(day: &Path, n: u64, saved_at: OffsetDateTime) {
+        let json = day.join(format!("{}.json", stem(n)));
+        fs::write(&json, record(n, saved_at).to_string()).unwrap();
+        mark_published(&File::open(&json).unwrap(), saved_at).unwrap();
         fs::write(day.join(format!("{}.webp", stem(n))), b"image").unwrap();
     }
 
@@ -481,7 +632,13 @@ mod tests {
             pair(&day, id, now - Duration::days(age));
         }
         let path = |n, ext: &str| day.join(format!("{}.{ext}", stem(n)));
-        // Crossed frame keys, missing images and symlinks never authorize removal.
+        // Crossed frame keys, malformed sessions, missing images and symlinks
+        // never authorize removal.
+        let mut malformed = record(7, saved);
+        malformed["session_id"] = serde_json::json!("abc");
+        fs::write(path(7, "json"), malformed.to_string()).unwrap();
+        mark_published(&File::open(path(7, "json")).unwrap(), saved).unwrap();
+        fs::write(path(7, "webp"), b"foreign").unwrap();
         fs::rename(path(4, "json"), path(40, "json")).unwrap();
         fs::remove_file(path(5, "webp")).unwrap();
         fs::write(day.join("note"), b"unrelated").unwrap();
@@ -504,11 +661,89 @@ mod tests {
         assert!(path(3, "json").is_file() && path(3, "webp").is_file());
         assert!(path(40, "json").is_file() && path(4, "webp").is_file());
         assert!(path(5, "json").is_file());
+        assert!(path(7, "json").is_file() && path(7, "webp").is_file());
         assert!(path(6, "webp").is_symlink() && path(6, "json").is_file());
         assert_eq!(fs::read(day.join("other.webp")).unwrap(), b"image");
         assert_eq!(fs::read(day.join("note")).unwrap(), b"unrelated");
         assert!(archive.root.join("2026-12-20").is_dir());
         assert!(archive.root.join("2026-12-21").is_symlink());
+        fs::remove_dir_all(archive.root).unwrap();
+    }
+
+    #[test]
+    fn retention_waits_a_full_week_after_delayed_publication() {
+        let (archive, root, day) = fixture();
+        let saved = OffsetDateTime::parse("2026-12-19T15:02:00Z", &Rfc3339).unwrap();
+        let published = saved + Duration::minutes(10);
+        let mut value = record(1, saved);
+        let photo = Photo {
+            info: serde_json::from_value(value["image"].take()).unwrap(),
+            webp: b"image".to_vec(),
+        };
+        let frame: Frame = serde_json::from_value(value).unwrap();
+        let json = day.join(format!("{}.json", stem(1)));
+        let webp = day.join(format!("{}.webp", stem(1)));
+        archive
+            .save_with_clock(&root, frame, photo, &Delivery::default(), || {
+                assert!(webp.is_file());
+                if json.is_file() { published } else { saved }
+            })
+            .unwrap();
+        let data: Record = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        assert_eq!(data.saved_at, saved.format(&Rfc3339).unwrap());
+        let week = Duration::hours(168);
+        archive
+            .sweep(&root, Some(week), published + week - Duration::NANOSECOND)
+            .unwrap();
+        assert!(json.is_file() && webp.is_file());
+        archive.sweep(&root, Some(week), published + week).unwrap();
+        assert!(!json.exists() && !webp.exists());
+        fs::remove_dir_all(archive.root).unwrap();
+    }
+
+    #[test]
+    fn recovery_requires_a_finished_write_and_matching_ownership() {
+        let (archive, root, day) = fixture();
+        let dir = open(&root, DATE, OFlags::DIRECTORY).unwrap();
+        let marker = |n| format!("{WRITING}{}", stem(n));
+        let path = |n| day.join(marker(n));
+        let now = OffsetDateTime::now_utc();
+        // Both expected names alone are insufficient.
+        fs::create_dir(path(1)).unwrap();
+        fs::write(path(1).join(IMAGE), b"foreign").unwrap();
+        fs::write(path(1).join(RESULT), b"unrelated").unwrap();
+        for n in 2..=4 {
+            let (stage, image, result, _) = create_stage(&dir, &marker(n)).unwrap();
+            write_file(&image, b"image").unwrap();
+            write_file(&result, b"staged").unwrap();
+            link(&stage, IMAGE, &dir, &format!("{}.webp", stem(n))).unwrap();
+            let staged = path(n).join(RESULT);
+            if n == 4 {
+                fs::write(path(n).join(OWNER), b"bad marker").unwrap();
+            } else {
+                fs::remove_file(&staged).unwrap();
+                if n == 2 {
+                    fs::write(staged, b"replacement").unwrap();
+                } else {
+                    symlink(path(1).join(RESULT), staged).unwrap();
+                }
+            }
+        }
+        let active = create_stage(&dir, &marker(5)).unwrap();
+        archive.sweep(&root, None, now).unwrap();
+        assert!(path(5).join(IMAGE).is_file() && path(5).join(RESULT).is_file());
+        drop(active);
+        archive.sweep(&root, None, now).unwrap();
+        assert!(!path(5).exists());
+        assert_eq!(fs::read(path(1).join(IMAGE)).unwrap(), b"foreign");
+        assert_eq!(fs::read(path(1).join(RESULT)).unwrap(), b"unrelated");
+        assert_eq!(fs::read(path(2).join(RESULT)).unwrap(), b"replacement");
+        assert!(path(3).join(RESULT).is_symlink());
+        assert_eq!(fs::read(path(4).join(OWNER)).unwrap(), b"bad marker");
+        for n in 2..=4 {
+            assert!(path(n).join(IMAGE).is_file());
+            assert!(day.join(format!("{}.webp", stem(n))).is_file());
+        }
         fs::remove_dir_all(archive.root).unwrap();
     }
 
@@ -519,22 +754,20 @@ mod tests {
         let stage = |prefix: &str, n| day.join(format!("{prefix}{}", stem(n)));
         let photo = |n| day.join(format!("{}.webp", stem(n)));
         let json = |n| day.join(format!("{}.json", stem(n)));
+        let dir = open(&root, DATE, OFlags::DIRECTORY).unwrap();
         for n in 1..=3 {
-            pair(&day, n, now);
-            let marker = stage(WRITING, n);
-            fs::create_dir(&marker).unwrap();
-            fs::hard_link(photo(n), marker.join(IMAGE)).unwrap();
+            let marker = format!("{WRITING}{}", stem(n));
+            let (stage, image, result, _) = create_stage(&dir, &marker).unwrap();
+            write_file(&image, b"image").unwrap();
+            link(&stage, IMAGE, &dir, &format!("{}.webp", stem(n))).unwrap();
+            write_file(&result, record(n, now).to_string().as_bytes()).unwrap();
             match n {
-                // Stopped before commit, with and without a later replacement.
-                1 | 2 => {
-                    fs::rename(json(n), marker.join(RESULT)).unwrap();
-                    if n == 2 {
-                        fs::remove_file(photo(n)).unwrap();
-                        fs::write(photo(n), b"replacement").unwrap();
-                    }
+                1 => (), // Stopped before publishing the JSON.
+                2 => {
+                    fs::remove_file(photo(n)).unwrap();
+                    fs::write(photo(n), b"replacement").unwrap();
                 }
-                // Both files committed. Cleanup has not happened.
-                3 => fs::hard_link(json(n), marker.join(RESULT)).unwrap(),
+                3 => link(&stage, RESULT, &dir, &format!("{}.json", stem(n))).unwrap(),
                 _ => unreachable!(),
             }
         }
@@ -543,7 +776,6 @@ mod tests {
         let old = json(4).metadata().unwrap();
         fs::rename(json(4), day.join("moved")).unwrap();
         pair(&day, 4, now);
-        let dir = open(&root, DATE, OFlags::DIRECTORY).unwrap();
         expire(&dir, &stem(4), &old).unwrap();
 
         // Simulate a restart after hiding the JSON, after removing the WebP,

@@ -6,7 +6,7 @@ mod retention;
 
 use archive::Archive;
 use delivery::Delivery;
-use gate_ipc::{Listener, Packet, Socket, response};
+use gate_ipc::{Listener, MAX_WEBP_DIMENSION, Packet, Socket, response};
 use record::Frame;
 use serde_json::Value;
 use std::{
@@ -56,6 +56,13 @@ fn accept(socket: Socket, queue: &SyncSender<Job>, load: &Mutex<Load>) -> io::Re
     let packet = socket.recv()?;
     if packet.msg["type"] != "store" {
         return Err(io::ErrorKind::InvalidData.into());
+    }
+    if ["width", "height"]
+        .iter()
+        .any(|key| packet.msg[*key].as_u64().unwrap() > u64::from(MAX_WEBP_DIMENSION))
+    {
+        reply(&socket, &packet.msg, Some("webp_dimension_exceeded"));
+        return Ok(());
     }
     let size = packet
         .buffers
@@ -172,10 +179,20 @@ fn run() -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // A final store sent during audit's grace period may still be in the
+    // listen backlog when shutdown arrives on the management socket.
+    if shutdown.is_some() {
+        for _ in 0..MAX_COUNT {
+            let Ok(socket) = listener.accept() else { break };
+            if let Err(e) = accept(socket, &queue, &load) {
+                eprintln!("gate-storage packet_failed kind={:?}", e.kind());
+            }
+        }
+    }
     drop(listener);
     drop(queue);
     drop(stop);
-    let deadline = Instant::now() + Duration::from_secs(2);
     while !worker.is_finished() || !cleaner.is_finished() {
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());

@@ -95,7 +95,7 @@ impl<'a> Supervisor<'a> {
         let pool = &mut self.pool;
         match event {
             Event::Message(Control, msg) => self.control(msg),
-            Event::AuditReady(version) => self.audit.observe_version(pool, version),
+            Event::AuditReady(version) => self.audit.restored(pool, version),
             Event::Message(Audit, msg) => self.audit.message(&msg, pool, &self.clients),
             Event::Exited(Audit, _) => self.audit.lost(pool, &self.clients),
             Event::Message(Ingest(id), msg) if msg["type"] == "input_state" => {
@@ -215,11 +215,17 @@ impl<'a> Supervisor<'a> {
 
     fn run(&mut self, stop: &AtomicBool) {
         while !stop.load(Ordering::Relaxed) {
+            // A new tunnel cannot mask a pending last-control disconnect.
+            // Already registered tunnels still protect the stream, and their
+            // own last disconnect cancels even a pending start.
+            for event in self.pool.poll() {
+                self.event(event);
+            }
             if self.tunnels.lost_last() {
                 self.cancel_all("tunnel_closed");
             }
-            for event in self.pool.poll() {
-                self.event(event);
+            if stop.load(Ordering::Relaxed) {
+                break;
             }
             self.reconcile();
             thread::sleep(Duration::from_millis(10));

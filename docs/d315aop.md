@@ -141,6 +141,8 @@ dpkg-query -W nvidia-l4t-core
 
 `gate-audit`가 기동 시 `VLM_TIMEOUT_SECONDS`를 양의 정수로 읽고 [요청별 제한 시간](ipc.md#통신-방식)을 `gate-vlm-client`에 전달한다. 예를 들어 `--env VLM_TIMEOUT_SECONDS=45`를 지정하면 호출마다 최대 45초를 기다린다. 이 값은 [SSH 터널의 30초 무응답 기준](streaming.md#ssh-터널-종료-기준)이나 YuNet 검출 기한에 영향을 주지 않는다.
 
+전체 기한 안에서 DNS 조회와 TCP 연결에는 각각 최대 1초를 적용한다. 전체 기한이 남았더라도 이 단계에서 시간이 초과되면 `timeout`으로 처리한다. 즉시 연결이 거부되면 `http_error`로 기록한다. 전체 기한을 늘려도 두 단계의 제한과 [응답 크기 상한](audit.md#vlm의-openai-호환-api)은 그대로다.
+
 ## 저장소와 연산 자원
 
 [입력 설정 예시](streaming.md#카메라와-비디오-설정-예시)의 `clip`은 호스트의 동영상 디렉터리를 컨테이너의 `/media/input`에 읽기 전용으로 마운트하는 안이다. 입력 파일은 판정 결과 보관 경로와 분리하고 만료 정리 대상에서 제외한다. `feed`는 장치에서 설정된 RTSP 입력 주소로 접속한다.

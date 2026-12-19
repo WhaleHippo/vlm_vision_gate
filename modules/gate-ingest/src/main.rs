@@ -3,7 +3,7 @@ mod h264;
 mod route;
 mod rtsp;
 
-use gate_ipc::{Buffer, Role, Socket, image, monotonic_ns, response};
+use gate_ipc::{Buffer, MAX_WEBP_DIMENSION, Role, Socket, image, monotonic_ns, response};
 use route::{Frame, Route};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,6 +93,7 @@ struct Input {
     routes: Arc<Routes>,
     control: Socket,
     source: String,
+    audit: bool,
     layout: Option<Layout>,
     session: u64,
     id: u64,
@@ -144,6 +145,12 @@ impl Input {
             self.layout = Some(layout);
             self.session = arrival.max(self.session + 1);
             self.id = 0;
+            if self.audit && layout.width.max(layout.height) > MAX_WEBP_DIMENSION {
+                eprintln!(
+                    "gate-ingest source={} session={} width={} height={} storage_warning=webp_dimension_exceeded",
+                    self.source, self.session, layout.width, layout.height
+                );
+            }
             self.state("ready", None)?;
         }
         self.id += 1;
@@ -247,6 +254,7 @@ fn run() -> io::Result<()> {
         routes: routes.clone(),
         control: control.try_clone()?,
         source: source.clone(),
+        audit,
         layout: None,
         session: 0,
         id: 0,
@@ -295,11 +303,9 @@ fn run() -> io::Result<()> {
                 } else {
                     continue;
                 }
-                // An initial audit unsubscribe starts playback when the
-                // assigned filter is temporarily unavailable.
-                if (is_audit || msg["type"] == "subscribe")
-                    && let Some(spawn) = start.take()
-                {
+                // Only the audit decision releases playback of the designated
+                // source. An unsubscribe means the filter isn't ready yet.
+                if is_audit && let Some(spawn) = start.take() {
                     decoder = Some(spawn());
                 }
             }

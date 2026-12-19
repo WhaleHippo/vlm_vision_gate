@@ -253,6 +253,35 @@ fn audit_changes_recheck_static_frames_and_fence_delayed_acknowledgements() {
 }
 
 #[test]
+fn restarted_filter_rebuilds_the_baseline_after_catalog_rollback() {
+    let mut old = Harness::start("front");
+    old.frame(1, 1, 60);
+    let (s, p) = old.request(1);
+    let mut ack = success(&p);
+    ack["list_version"] = json!(5);
+    s.send_msg(&ack).unwrap();
+    old.frame(1, 2, 160);
+    let (pending, stale) = old.request(2);
+    old.shutdown();
+
+    let mut restored = Harness::start("front");
+    for (id, value) in [(3, 60), (4, 60), (5, 160), (6, 160)] {
+        restored.frame(1, id, value);
+    }
+    let mut late = success(&stale);
+    late["list_version"] = json!(5);
+    assert!(pending.send_msg(&late).is_err());
+    for id in [3, 5] {
+        let (s, p) = restored.request(id);
+        let mut ack = success(&p);
+        ack["list_version"] = json!(1);
+        s.send_msg(&ack).unwrap();
+    }
+    restored.quiet();
+    restored.shutdown();
+}
+
+#[test]
 fn registration_under_the_new_list_is_the_baseline_in_either_delivery_order() {
     for notice_first in [true, false] {
         let mut h = Harness::start("front");

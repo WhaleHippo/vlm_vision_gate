@@ -121,11 +121,26 @@ impl Harness {
     }
 
     fn shutdown(&mut self) {
+        let start = self.begin_shutdown();
+        self.wait_stopped(start);
+    }
+
+    fn begin_shutdown(&self) -> Instant {
         let start = Instant::now();
-        let request = json!({"type":"shutdown"});
-        self.management.send_msg(&request).unwrap();
+        self.management
+            .send_msg(&json!({"type":"shutdown"}))
+            .unwrap();
+        // The listener is dropped when the management loop accepts shutdown.
+        while self.path.join("in").exists() {
+            assert!(start.elapsed() < LIMIT);
+            thread::sleep(Duration::from_millis(4));
+        }
+        start
+    }
+
+    fn wait_stopped(&mut self, start: Instant) {
         assert!(matches_response(
-            &request,
+            &json!({"type":"shutdown"}),
             &self.management.recv().unwrap().msg
         ));
         assert!(self.child.wait().unwrap().success());
@@ -634,6 +649,50 @@ fn slow_storage_is_bounded_until_a_matching_ack_releases_capacity() {
     storage.send_msg(&response(&packet.msg, None)).unwrap();
     drop(busy);
     h.shutdown();
+}
+
+#[test]
+fn shutdown_stores_completed_frame_once_even_if_last_call_fails() {
+    for fail_last in [false, true] {
+        let mut h = Harness::start(&[]);
+        if fail_last {
+            h.apply(json!({"op":"audit_add","audit_id":"B","prompt":"private prompt"}));
+        }
+        let ack = h.enqueue(1);
+        let (socket, request) = if fail_last {
+            pass(h.infer(&ack));
+            h.infer_for(&ack, 2, "private prompt")
+        } else {
+            h.infer(&ack)
+        };
+        h.enqueue(2);
+        let start = h.begin_shutdown();
+        thread::sleep(Duration::from_millis(80));
+        if fail_last {
+            socket
+                .send_msg(&response(&request, Some("http_error")))
+                .unwrap();
+        } else {
+            pass((socket, request));
+        }
+        h.saved(&ack, &[(1, "door", 3)]);
+        h.wait_stopped(start);
+        assert!(accept(&h.storage, QUIET).is_none());
+        assert!(accept(&h.vlm, QUIET).is_none());
+    }
+}
+
+#[test]
+fn shutdown_during_first_call_does_not_start_second_or_store_partial_results() {
+    let mut h = Harness::start(&[]);
+    h.apply(json!({"op":"audit_add","audit_id":"B","prompt":"private prompt"}));
+    let active = h.infer(&h.enqueue(1));
+    let start = h.begin_shutdown();
+    thread::sleep(Duration::from_millis(80));
+    pass(active);
+    h.wait_stopped(start);
+    assert!(accept(&h.storage, QUIET).is_none());
+    assert!(accept(&h.vlm, QUIET).is_none());
 }
 
 #[test]

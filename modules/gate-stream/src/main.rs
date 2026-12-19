@@ -222,7 +222,8 @@ impl Input {
 
 #[derive(Default)]
 struct Clock {
-    start: Option<(Option<i64>, u64)>,
+    last_sample: Option<(u64, u64)>, // media time and local monotonic time
+    pts_offset: Option<i128>,
     last_slot: Option<u64>,
     last_idr: u64,
     // One second of published media time, with one timestamp at its left edge.
@@ -233,14 +234,29 @@ const SECOND: u64 = 1_000_000_000;
 const JITTER: u64 = 5_000_000;
 
 impl Clock {
-    // Media time follows the paced input. Fall back to the local monotonic
-    // clock for sources without PTS. Empty presentation slots stay empty.
+    fn media_time(&mut self, pts: Option<i64>, now: u64) -> u64 {
+        let (last, wall) = self.last_sample.unwrap_or((0, now));
+        // Bridge missing PTS from the most recent sample, even if the media
+        // clock has advanced much faster or slower than the local clock.
+        let mut ns = last.saturating_add(now.saturating_sub(wall));
+        if let Some(t) = pts.map(i128::from) {
+            if let Some(offset) = self.pts_offset
+                && t + offset >= i128::from(last) - i128::from(JITTER)
+            {
+                ns = (t + offset).clamp(i128::from(last), i128::from(u64::MAX)) as u64;
+            } else {
+                // Anchor the first PTS or a restarted timeline here. Keep the
+                // occupied slot, but force fresh faces on the next publication.
+                self.pts_offset = Some(i128::from(ns) - t);
+                self.times.clear();
+            }
+        }
+        self.last_sample = Some((ns, now));
+        ns
+    }
+
     fn sample(&mut self, pts: Option<i64>, now: u64, fps: u32) -> Option<(u64, bool)> {
-        let (base, wall) = *self.start.get_or_insert((pts, now));
-        let ns = match pts.zip(base) {
-            Some((t, t0)) if t >= t0 => t.abs_diff(t0),
-            _ => now.saturating_sub(wall),
-        };
+        let ns = self.media_time(pts, now);
         let slot =
             (u128::from(ns.saturating_add(JITTER)) * u128::from(fps) / u128::from(SECOND)) as u64;
         if self.last_slot.is_some_and(|last| slot <= last) {
@@ -546,6 +562,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn missing_pts_bridge_preserves_media_time_and_returns_to_pts() {
+        const MS: u64 = 1_000_000;
+        for fps in [10, 30] {
+            let mut clock = Clock::default();
+            // The PTS epoch is arbitrary. Local arrivals bunch up while
+            // the media timeline continues to advance at 10 FPS.
+            for (pts, wall, expected) in [
+                (None, 0, 0),
+                (Some(9_000), 100, 100),
+                (Some(9_100), 101, 200),
+                (None, 201, 300),
+                (Some(9_300), 202, 400),
+                (Some(9_400), 203, 500),
+            ] {
+                assert_eq!(
+                    clock.sample(pts.map(|p| p * MS as i64), wall * MS, fps),
+                    Some((expected * MS, true))
+                );
+            }
+            // Local time may also run ahead. Don't stall to catch up.
+            assert_eq!(clock.sample(None, 903 * MS, fps), Some((1_200 * MS, true)));
+            assert_eq!(
+                clock.sample(Some(9_600_000_000), 1_003 * MS, fps),
+                Some((1_300 * MS, true))
+            );
+            assert_eq!(
+                clock.sample(Some(9_700_000_000), 1_004 * MS, fps),
+                Some((1_400 * MS, true))
+            );
+        }
+    }
+
+    #[test]
+    fn backward_pts_restarts_detection_without_repeating_a_slot() {
+        const MS: u64 = 1_000_000;
+        let mut clock = Clock::default();
+        for n in 0..=600 {
+            let t = n * 100 * MS;
+            assert_eq!(clock.sample(Some(t as i64), t, 10), Some((t, true)));
+        }
+        for n in 0..10 {
+            let t = (601 + n) * 100 * MS;
+            assert_eq!(
+                clock.sample(Some((n * 100 * MS) as i64), t, 10),
+                Some((t, true))
+            );
+        }
+
+        let mut clock = Clock::default();
+        assert_eq!(clock.sample(Some(1_000_000_000), 0, 30), Some((0, true)));
+        assert_eq!(
+            clock.sample(Some(1_034_000_000), 34 * MS, 30),
+            Some((34 * MS, false))
+        );
+        assert_eq!(clock.sample(Some(0), 35 * MS, 30), None);
+        // The old coordinates would otherwise be reused in this 100 ms window.
+        assert_eq!(
+            clock.sample(Some(33_000_000), 36 * MS, 30),
+            Some((68 * MS, true))
+        );
+        assert_eq!(clock.sample(Some(33_000_000), 100 * MS, 30), None);
     }
 
     #[test]

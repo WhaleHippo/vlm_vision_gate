@@ -124,6 +124,17 @@ impl Store {
         }
     }
 
+    // Move both clocks for a synthetic, already-published record.
+    fn backdate(&self, n: impl Display, record: &Value) {
+        let saved = OffsetDateTime::parse(record["saved_at"].as_str().unwrap(), &Rfc3339).unwrap();
+        let path = self.path(n, "json");
+        fs::write(&path, record.to_string()).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(saved.into())
+            .unwrap();
+    }
+
     fn wait_deleted(&self, n: impl Display) {
         let start = Instant::now();
         while self.path(&n, "json").exists() || self.path(&n, "webp").exists() {
@@ -212,7 +223,7 @@ fn request_with_results(n: u64, count: usize) -> Value {
         })
         .collect();
     let mut message = json!({
-        "type":"store", "source_id":"front", "session_id":"s7", "frame_id":n, "pts_ns":null,
+        "type":"store", "source_id":"front", "session_id":"7", "frame_id":n, "pts_ns":null,
         "request_id":id, "received_at_unix_ms":RECEIVED_MS, "results":results
     });
     message
@@ -365,7 +376,7 @@ fn long_results_are_saved_delivered_and_expired_as_one_record() {
     let size = fs::metadata(store.path(1, "json")).unwrap().len() as usize;
     assert!(size > MAX_PACKET && size <= MAX_RESULTS_BYTES);
     record["saved_at"] = json!("2021-01-01T00:00:00Z");
-    fs::write(store.path(1, "json"), record.to_string()).unwrap();
+    store.backdate(1, &record);
     fs::write(store.base.join("storage.yaml"), "retention_days: 1").unwrap();
     store.wait_deleted(1);
 
@@ -435,22 +446,55 @@ fn failed_writes_never_publish() {
         Some("write_failed"),
     );
     store.assert_absent(2);
-    let mut wide = request(3);
-    wide.as_object_mut()
-        .unwrap()
-        .extend(image(16385, 1, 16385 * 3).as_object().unwrap().clone());
-    reply(
-        store.send(&wide, &vec![0; 16385 * 3]),
-        &wide,
-        Some("webp_encode_failed"),
-    );
-    store.assert_absent(3);
 
     store.save(4);
     store.received(&mut tcp, 4);
     assert_eq!(fs::read_dir(store.day()).unwrap().count(), 2);
     store.assert_released();
     store.shutdown();
+}
+
+#[test]
+fn webp_limits_apply_to_each_axis_without_resizing() {
+    let mut store = Store::new();
+    let mut tcp = store.receiver();
+    for (n, w, h) in [(1, 16385, 2), (2, 16384, 2), (3, 2, 16385), (4, 2, 16384)] {
+        let mut msg = request(n);
+        let stride = w as usize * 3;
+        msg.as_object_mut()
+            .unwrap()
+            .extend(image(w, h, stride).as_object().unwrap().clone());
+        let bytes = noise(stride * h as usize);
+        let pending = store.send(&msg, &bytes);
+        if w.max(h) > 16384 {
+            reply(pending, &msg, Some("webp_dimension_exceeded"));
+            store.assert_absent(n);
+        } else {
+            reply(pending, &msg, None);
+            store.received(&mut tcp, n);
+            let webp = fs::read(store.path(n, "webp")).unwrap();
+            let image = image::load_from_memory_with_format(&webp, ImageFormat::WebP)
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(image.dimensions(), (w, h));
+            assert_eq!(image.into_raw(), bytes);
+        }
+    }
+    store.assert_released();
+    store.shutdown();
+}
+
+#[test]
+fn shutdown_drains_stores_already_sent_on_the_listener() {
+    let mut store = Store::new();
+    let pending: Vec<_> = (1..=3)
+        .map(|n| store.send(&request(n), &portrait()))
+        .collect();
+    store.shutdown();
+    for (n, socket) in (1..=3).zip(pending) {
+        reply(socket, &request(n), None);
+        assert!(store.path(n, "webp").is_file() && store.path(n, "json").is_file());
+    }
 }
 
 #[test]
@@ -462,11 +506,11 @@ fn collisions_never_replace_or_mix_files() {
     let before = store.saved(1);
     let original = fs::read(store.path(1, "webp")).unwrap();
     let mut next = request(1);
-    next["session_id"] = json!("s8");
+    next["session_id"] = json!("8");
     reply(store.send(&next, &noise(210)), &next, None);
     store.received(&mut tcp, "1~1");
     assert_eq!(store.saved(1), before);
-    assert_eq!(store.saved("1~1")["session_id"], "s8");
+    assert_eq!(store.saved("1~1")["session_id"], "8");
     assert_eq!(fs::read(store.path(1, "webp")).unwrap(), original);
     assert_ne!(fs::read(store.path("1~1", "webp")).unwrap(), original);
 
@@ -622,7 +666,7 @@ fn invalid_arrays_reject_the_entire_frame_before_detection_or_delivery() {
     let reject = |msg: Value| {
         reply(store.send(&msg, &portrait()), &msg, Some("invalid_result"));
     };
-    for key in ["source_id", "session_id", "request_id"] {
+    for key in ["source_id", "request_id"] {
         let mut msg = request(2);
         msg[key] = json!("..");
         reject(msg);
@@ -720,11 +764,7 @@ fn live_retention_uses_saved_at_and_preserves_unrelated_files() {
         if days == 7 {
             value["frame_id"] = json!(70); // Same layout, unrelated path.
         }
-        fs::write(
-            store.path(days, "json"),
-            serde_json::to_vec(&value).unwrap(),
-        )
-        .unwrap();
+        store.backdate(days, &value);
     }
     for (n, ext) in [(5, "webp"), (6, "json")] {
         let outside = store.base.join(format!("outside.{ext}"));
@@ -734,7 +774,7 @@ fn live_retention_uses_saved_at_and_preserves_unrelated_files() {
     store.save(2);
     let mut old = store.saved("2~1");
     old["saved_at"] = store.saved(4)["saved_at"].clone();
-    fs::write(store.path("2~1", "json"), old.to_string()).unwrap();
+    store.backdate("2~1", &old);
     fs::write(store.day().join("notes"), b"keep").unwrap();
     // Each expired frame serves as a signal that the new setting took effect.
     fs::write(&config, "retention_days: 14").unwrap();

@@ -310,6 +310,7 @@ dependencies = [
  "base64 0.22.1",
  "gate-ipc",
  "image",
+ "rustix",
  "serde",
  "serde_json",
  "ureq",

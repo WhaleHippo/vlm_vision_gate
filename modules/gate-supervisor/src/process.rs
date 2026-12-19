@@ -320,16 +320,15 @@ impl<'a> Pool<'a> {
     }
 
     pub fn shutdown(&mut self) {
-        // Upstream first. Allow audit and storage a bounded drain while their
-        // respective VLM and detection services are still available.
-        for rank in 0..=4 {
+        // Stop new inference alongside input. Keep VLM and storage available
+        // for the last in-flight inference and detector for the last write.
+        for rank in 0..=3 {
             for (node, w) in &mut self.workers {
                 let stage = match node {
-                    Control | Ingest(_) | Filter | Stream(_) => 0,
-                    Audit => 1,
-                    Storage | Vlm => 2,
-                    Yunet => 3,
-                    Media => 4,
+                    Control | Ingest(_) | Filter | Stream(_) | Audit => 0,
+                    Storage | Vlm => 1,
+                    Yunet => 2,
+                    Media => 3,
                 };
                 if rank == stage {
                     w.terminate();

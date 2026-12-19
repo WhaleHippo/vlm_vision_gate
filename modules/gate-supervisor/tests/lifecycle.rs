@@ -343,8 +343,12 @@ test "$1" = "$GATE_CONFIG_DIR/mediamtx.yml" && exec mock-media
         self.recv(&format!("stream{id}"), "shutdown");
     }
 
-    fn finish(mut self) {
+    fn finish(self) {
         signal(self.child.id(), "-TERM");
+        self.wait_for_exit();
+    }
+
+    fn wait_for_exit(mut self) {
         let limit = Instant::now() + WAIT;
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < limit, "shutdown timed out");
@@ -413,8 +417,12 @@ fn supervisor_lifecycle() {
     rig.connection("a", false);
     rig.quiet("ingestfront");
     rig.connection("b", false);
-    rig.stopped("front");
     rig.connection("a", true);
+    rig.stopped("front");
+    rig.command("a", 16, "front", "update");
+    assert_eq!(rig.result(16, false)["error"], "not_streaming");
+    rig.quiet("audit");
+    rig.quiet("storage");
     rig.start("side", 8);
     rig.crash("control");
     rig.stopped("side");
@@ -440,7 +448,10 @@ fn supervisor_lifecycle() {
     rig.connection("a", true);
     rig.command("a", 10, "side", "start");
     rig.ready("side");
+    signal(rig.child.id(), "-STOP");
     drop(last);
+    let replacement = UnixStream::connect(root.join("register")).unwrap();
+    signal(rig.child.id(), "-CONT");
     rig.stopped("front");
     rig.stopped("side");
     rig.result(10, false);
@@ -448,6 +459,11 @@ fn supervisor_lifecycle() {
     assert_eq!(rig.accept(), "mediamtx");
     rig.quiet("ingestfront");
     rig.quiet("ingestside");
+    rig.quiet("audit");
+    rig.quiet("storage");
+    rig.start("side", 17);
+    drop(replacement);
+    rig.stopped("side");
 
     rig.crash("filter");
     assert_eq!(rig.recv("ingestfront", "unsubscribe")["route"], "audit");
@@ -528,11 +544,92 @@ sources:
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn new_tunnel_cannot_hide_the_last_control_disconnect() {
+    if env::var_os("MOCK_OBSERVER").is_some() {
+        return;
+    }
+    let mut rig = Fixture::with_audit("handoff");
+    rig.connection("a", true);
+    rig.start("front", 1);
+    signal(rig.child.id(), "-STOP");
+    rig.connection("a", false);
+    rig.quiet("ingestfront"); // Allow the mock control to forward the close.
+    let tunnel = UnixStream::connect(rig.root.join("register")).unwrap();
+    signal(rig.child.id(), "-CONT");
+    rig.stopped("front");
+    rig.quiet("ingestfront");
+
+    // The same tunnel now protects a fresh start even after control closes.
+    rig.connection("a", true);
+    rig.start("front", 2);
+    rig.connection("a", false);
+    rig.quiet("ingestfront");
+    drop(tunnel);
+    rig.stopped("front");
+    rig.finish();
+}
+
+#[test]
+fn audit_shutdown_does_not_wait_for_a_stalled_input() {
+    if env::var_os("MOCK_OBSERVER").is_some() {
+        return;
+    }
+    let rig = Fixture::with_audit("shutdown");
+    let ingest = rig.configs["ingestfront"]["pid"].as_u64().unwrap() as u32;
+    signal(ingest, "-STOP");
+    signal(rig.child.id(), "-TERM");
+    // A stopped input cannot acknowledge shutdown. Audit must receive its
+    // request without waiting for the supervisor's two-second kill timeout.
+    let audit = &rig.peers["audit"];
+    audit
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let stopped = audit.recv();
+    signal(ingest, "-CONT");
+    assert_eq!(stopped.unwrap().msg["type"], "shutdown");
+    rig.recv("ingestfront", "shutdown");
+    rig.recv("vlm-client", "shutdown");
+    rig.recv("storage", "shutdown");
+    rig.recv("yunet", "shutdown");
+    rig.wait_for_exit();
+}
+
 fn listed(req: &Value, version: u64) -> Value {
     let mut msg = response(req, None);
     msg["list_version"] = json!(version);
     msg["audits"] = json!([{"audit_id":"A","revision":version}]);
     msg
+}
+
+#[test]
+fn audit_rollback_replaces_the_filter_before_resubscribing() {
+    if env::var_os("MOCK_OBSERVER").is_some() {
+        return;
+    }
+    let mut rig = Fixture::with_audit("rollback");
+    rig.connection("a", true);
+    rig.start("front", 1);
+    let original = rig.configs["filter"]["pid"].clone();
+    for (index, version) in [5, 5, 1].into_iter().enumerate() {
+        fs::write(rig.root.join("mock-version"), version.to_string()).unwrap();
+        rig.crash("audit");
+        assert_eq!(rig.recv("ingestfront", "unsubscribe")["route"], "audit");
+        assert_eq!(rig.accept(), "audit");
+        if index == 0 {
+            assert_eq!(rig.recv("filter", "audit_changed")["list_version"], 5);
+        } else if version == 1 {
+            rig.recv("filter", "shutdown");
+            assert_eq!(rig.accept(), "filter");
+            assert_ne!(rig.configs["filter"]["pid"], original);
+        } else {
+            rig.quiet("filter");
+        }
+        assert_eq!(rig.recv("ingestfront", "subscribe")["route"], "audit");
+    }
+    rig.quiet("streamfront");
+    rig.quiet("storage");
+    rig.finish();
 }
 
 #[test]

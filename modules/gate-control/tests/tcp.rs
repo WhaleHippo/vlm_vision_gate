@@ -104,6 +104,35 @@ fn success(req: &Value, fps: u32) -> Value {
 }
 
 #[test]
+fn disconnect_precedes_replacement_waiting_in_the_same_poll() {
+    let mock = Mock::launch();
+    let pid = mock.child.id() as libc::pid_t;
+    for trailing in [0, 8192] {
+        let (mut a, aid) = mock.client();
+        // SAFETY: this is our own live child and status is writable. Stop it
+        // before queuing both sockets so the test doesn't depend on timing.
+        let mut status = 0;
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+            assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+        }
+        assert!(libc::WIFSTOPPED(status));
+        a.write_all(&vec![b' '; trailing]).unwrap();
+        drop(a);
+        let b = TcpStream::connect(mock.addr).unwrap();
+        // SAFETY: resume the same stopped child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+
+        assert_eq!(mock.recv("control_close")["connection_id"], aid);
+        let bid = mock.recv("control_open")["connection_id"].clone();
+        assert_ne!(aid, bid);
+        drop(b);
+        assert_eq!(mock.recv("control_close")["connection_id"], bid);
+    }
+    mock.shutdown();
+}
+
+#[test]
 fn fragmented_lines_shared_channel_and_reverse_delivery() {
     let mock = Mock::launch();
     let (mut a, aid) = mock.client();

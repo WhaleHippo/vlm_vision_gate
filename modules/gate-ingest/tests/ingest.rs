@@ -258,6 +258,42 @@ fn mp4_playback_two_routes_stall_resubscribe_and_eof() {
 }
 
 #[test]
+fn stream_subscription_waits_for_the_first_audit_decision() {
+    for subscribe in [true, false] {
+        let dir = Temp::new();
+        let path = clip(&dir, 3);
+        let mut node = Node::start("file", path.to_str().unwrap(), true);
+        let stream = node.subscribe(&dir, "stream");
+        node.control
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        assert!(matches!(
+            node.control.recv(),
+            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        ));
+        node.control.set_read_timeout(Some(WAIT)).unwrap();
+        let unsubscribe = json!({"type":"unsubscribe","route":"audit","source_id":"clip"});
+        let audit = if subscribe {
+            Some(node.subscribe(&dir, "audit"))
+        } else {
+            node.control.send_msg(&unsubscribe).unwrap();
+            None
+        };
+        let session = node.state("ready");
+        let first = frame(&stream, &session);
+        assert_eq!(first.msg["frame_id"], 1);
+        if let Some(audit) = audit {
+            assert_eq!(frame(&audit, &session).msg, first.msg);
+        }
+        node.control.send_msg(&unsubscribe).unwrap();
+        assert_eq!(frame(&stream, &session).msg["frame_id"], 2);
+        assert_eq!(frame(&stream, &session).msg["frame_id"], 3);
+        assert_eq!(node.state("ended"), session);
+        node.stop();
+    }
+}
+
+#[test]
 fn unassigned_audit_is_ignored_and_file_error_is_terminal() {
     let dir = Temp::new();
     let path = clip(&dir, 5);
@@ -308,7 +344,7 @@ fn rtsp_server(listener: TcpListener, always_bye: bool) {
     for (w, h) in [(64, 32), (32, 64)] {
         let mut socket = BufReader::new(listener.accept().unwrap().0);
         socket.get_mut().set_read_timeout(Some(WAIT)).unwrap();
-        let (avcc, data) = encoded(w, h, 1);
+        let (avcc, data) = encoded(w, h, 2);
         let sets = nals(&data[0]);
         let sdp = format!(
             "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets={},{}\r\na=control:trackID=1\r\n",
@@ -348,6 +384,19 @@ fn rtsp_server(listener: TcpListener, always_bye: bool) {
             pkt.extend(part);
             socket.get_mut().write_all(&pkt).unwrap();
         }
+        // Another RTCP participant leaves while SSRC 1 is still sending.
+        socket
+            .get_mut()
+            .write_all(&[b'$', 1, 0, 8, 129, 203, 0, 1, 0, 0, 0, 2])
+            .unwrap();
+        let slice = nals(&data[1]).into_iter().find(|n| n[0] & 31 == 1).unwrap();
+        let mut next = vec![b'$', 0];
+        next.extend(((12 + slice.len()) as u16).to_be_bytes());
+        next.extend([128, 224, 0, 2]);
+        next.extend((256 + 9_000u32).to_be_bytes());
+        next.extend(1u32.to_be_bytes());
+        next.extend(slice);
+        socket.get_mut().write_all(&next).unwrap();
         thread::sleep(Duration::from_millis(100));
         if always_bye || w == 32 {
             socket
@@ -358,6 +407,13 @@ fn rtsp_server(listener: TcpListener, always_bye: bool) {
     }
 }
 
+fn check_rtsp_frames(stream: &Socket, session: &Value) {
+    assert_eq!(frame(stream, session).msg["frame_id"], 1);
+    let next = frame(stream, session);
+    assert_eq!(next.msg["frame_id"], 2);
+    assert_eq!(next.msg["pts_ns"], 100_000_000);
+}
+
 #[test]
 fn rtsp_fu_a_reconnect_rotated_input_and_normal_bye() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -365,12 +421,14 @@ fn rtsp_fu_a_reconnect_rotated_input_and_normal_bye() {
     let server = thread::spawn(move || rtsp_server(server, false));
     let dir = Temp::new();
     let mut node = Node::start("rtsp", &url, true);
+    let stream = node.subscribe(&dir, "stream");
     let audit = node.subscribe(&dir, "audit");
     let first = node.state("ready");
     let pkt = frame(&audit, &first);
     assert_eq!(pkt.msg["width"], 64);
     assert_eq!(pkt.msg["height"], 32);
     assert_eq!(pkt.msg["frame_id"], 1);
+    check_rtsp_frames(&stream, &first);
     assert_eq!(node.state("disconnected"), first);
     let second = node.state("ready");
     let number = |id: &Value| id.as_str().unwrap().parse::<u64>().unwrap();
@@ -380,6 +438,7 @@ fn rtsp_fu_a_reconnect_rotated_input_and_normal_bye() {
     assert_eq!(pkt.msg["height"], 64);
     assert_eq!(pkt.msg["stride_bytes"], 96);
     assert_eq!(pkt.msg["frame_id"], 1);
+    check_rtsp_frames(&stream, &second);
     assert_eq!(node.state("ended"), second);
     server.join().unwrap();
     node.stop();
@@ -409,13 +468,16 @@ fn rtcp_bye_from_camera_starts_new_session() {
     let server = thread::spawn(move || rtsp_server(server, true));
     let dir = Temp::new();
     let mut node = Node::start_kind("camera", "rtsp", &url, true);
+    let stream = node.subscribe(&dir, "stream");
     let audit = node.subscribe(&dir, "audit");
     let first = node.state("ready");
     assert_eq!(frame(&audit, &first).msg["frame_id"], 1);
+    check_rtsp_frames(&stream, &first);
     assert_eq!(node.state("disconnected"), first);
     let second = node.state("ready");
     assert_ne!(first, second);
     assert_eq!(frame(&audit, &second).msg["frame_id"], 1);
+    check_rtsp_frames(&stream, &second);
     assert_eq!(node.state("disconnected"), second);
     node.stop();
     server.join().unwrap();

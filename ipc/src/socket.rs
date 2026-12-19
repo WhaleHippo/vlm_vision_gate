@@ -234,7 +234,7 @@ mod tests {
     fn frame() -> Value {
         let mut msg = image(2, 2, 8);
         let header = json!({
-            "version":1, "type":"frame", "source_id":"front", "session_id":"s7",
+            "version":1, "type":"frame", "source_id":"front", "session_id":"7",
             "frame_id":42, "pts_ns":null, "received_at_unix_ms":1797639332123_u64
         });
         msg.as_object_mut()
@@ -249,6 +249,61 @@ mod tests {
         msg["request_id"] = json!("req");
         msg["results_bytes"] = json!(size);
         msg
+    }
+
+    #[test]
+    fn require_decimal_session_on_frame_requests_and_responses() {
+        let mut packets = vec![frame()];
+        for kind in ["detect", "enqueue", "store", "infer"] {
+            let mut msg = frame();
+            msg.as_object_mut().unwrap().extend(
+                json!({"type":kind, "request_id":"r", "prompt":"p", "timeout_seconds":1,
+                    "purpose":"stream", "detection_id":"d", "deadline_ns":1, "selected_ns":1})
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            let reply = response(&msg, Some("failed"));
+            if kind != "infer" {
+                packets.push(reply);
+            } else {
+                // infer_result is keyed by request_id alone.
+                assert!(validate(&reply).is_ok());
+            }
+            packets.push(msg);
+        }
+        for msg in &mut packets {
+            msg.as_object_mut().unwrap().remove("session_id");
+            assert!(validate(msg).is_err());
+        }
+        let state = json!({"version":1,"type":"input_state","source_id":"front","state":"error"});
+        assert!(validate(&state).is_ok());
+        packets.push(state);
+        for mut msg in packets {
+            for id in [
+                "0".to_owned(),
+                u64::MAX.to_string(),
+                format!("{:064}", u64::MAX),
+            ] {
+                msg["session_id"] = json!(id);
+                assert!(validate(&msg).is_ok(), "{msg}");
+            }
+            for id in [
+                json!(""),
+                json!("abc"),
+                json!("+1"),
+                json!("-1"),
+                json!("１"),
+                json!("1 "),
+                json!("18446744073709551616"),
+                json!("0".repeat(65)),
+                json!(1),
+                json!(null),
+            ] {
+                msg["session_id"] = id;
+                assert!(validate(&msg).is_err(), "{msg}");
+            }
+        }
     }
 
     #[test]
@@ -341,7 +396,7 @@ mod tests {
     fn results_bound_to_frame_registration_and_size() -> io::Result<()> {
         let mut msg = store(MAX_RESULTS_BYTES);
         msg["source_id"] = json!("s".repeat(64));
-        msg["session_id"] = json!("9".repeat(64));
+        msg["session_id"] = json!(format!("{:064}", u64::MAX));
         msg["request_id"] = json!("r".repeat(64));
         msg["frame_id"] = json!(u64::MAX);
         let (tag, size) = layout(&msg, Results)?;
@@ -355,7 +410,9 @@ mod tests {
             "results_bytes",
         ] {
             let mut other = msg.clone();
-            other[key] = if msg[key].is_string() {
+            other[key] = if key == "session_id" {
+                json!("8")
+            } else if msg[key].is_string() {
                 json!("other")
             } else {
                 json!(1)
@@ -380,7 +437,7 @@ mod tests {
         let (a, b) = Socket::pair()?;
         let bytes = br#"[{"request_id":"req"}]"#;
         let mut msg = store(bytes.len());
-        msg["session_id"] = json!("store-fd-test");
+        msg["source_id"] = json!("store-fd-test");
         let original = Buffer::new(&msg, Original, &[7; 16])?;
         let results = Buffer::new(&msg, Results, bytes)?;
         let unsealed = File::from(memfd_create(
@@ -453,7 +510,7 @@ mod tests {
     fn reject_bad_packets_and_drop_rights() -> io::Result<()> {
         let (a, b) = Socket::pair()?;
         let mut f = frame();
-        f["session_id"] = json!("invalid-test");
+        f["source_id"] = json!("invalid-test");
         let original = Buffer::new(&f, Original, &[0; 16])?;
         let fd = original.file.as_fd();
         let name = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;

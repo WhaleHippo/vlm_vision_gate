@@ -59,6 +59,7 @@ pub(crate) fn layout(msg: &Value, role: Role) -> io::Result<(String, usize)> {
         .ok_or_else(|| invalid("source_id"))?;
     let session = msg["session_id"]
         .as_str()
+        .filter(|id| super::valid_session_id(id))
         .ok_or_else(|| invalid("session_id"))?;
     let frame = msg["frame_id"]
         .as_u64()

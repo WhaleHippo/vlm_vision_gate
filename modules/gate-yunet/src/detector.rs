@@ -1,5 +1,6 @@
 //! OpenCV Zoo YuNet (2023mar and 2026may). Only the detection heads are needed.
-use gate_ipc::{Packet, monotonic_ns};
+use crate::Frame;
+use gate_ipc::monotonic_ns;
 use rten::{DataType, Dimension, Model, NodeId, RunOptions, ThreadPool, Value, ValueType};
 use rten_tensor::NdTensor;
 use std::{path::Path, sync::Arc};
@@ -69,7 +70,8 @@ impl Detector {
         })
     }
 
-    pub fn detect(&self, packet: Arc<Packet>, deadline: u64) -> Detection {
+    pub fn detect(&self, frame: Arc<Frame>, deadline: u64) -> Detection {
+        let packet = &frame.packet;
         // Socket::recv validated the entire RGB8 layout, FD identity and seals.
         let layout = Layout::new(
             self.size,
@@ -78,7 +80,7 @@ impl Detector {
         );
         let stride = packet.msg["stride_bytes"].as_u64().unwrap() as usize;
         let input = layout.prepare(packet.buffers[0].bytes(), stride)?;
-        drop(packet);
+        drop(frame);
         if monotonic_ns() >= deadline {
             return Err("deadline_exceeded");
         }

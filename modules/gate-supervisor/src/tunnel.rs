@@ -42,10 +42,26 @@ impl Tunnels {
     // sshd probes the actual SSH transport. An idle forwarding session has
     // no application traffic, so expire it only when its registration closes.
     pub fn lost_last(&mut self) -> bool {
+        fn connected(socket: &mut UnixStream) -> bool {
+            match socket.read(&mut [0; 4096]) {
+                Ok(n) => n > 0,
+                Err(err) => matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock),
+            }
+        }
+
+        // A new registration must not erase the transition to zero. Record
+        // it before admitting any replacements waiting in the listen queue.
+        let active = !self.empty();
+        self.sessions.retain_mut(connected);
+        let mut lost = active && self.empty();
         for _ in 0..64 {
             match self.listener.accept() {
-                Ok((socket, _)) if socket.set_nonblocking(true).is_ok() => {
-                    self.sessions.push(socket)
+                Ok((mut socket, _)) if socket.set_nonblocking(true).is_ok() => {
+                    if connected(&mut socket) {
+                        self.sessions.push(socket);
+                    } else if self.empty() {
+                        lost = true;
+                    }
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 _ => {
@@ -54,13 +70,7 @@ impl Tunnels {
                 }
             }
         }
-        let active = !self.empty();
-        self.sessions
-            .retain_mut(|socket| match socket.read(&mut [0; 4096]) {
-                Ok(n) => n > 0,
-                Err(err) => matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock),
-            });
-        active && self.empty()
+        lost
     }
 }
 
@@ -93,6 +103,11 @@ mod tests {
         assert_eq!(sessions.sessions.len(), 1);
         assert!(!sessions.lost_last());
         drop(second);
+        let replacement = UnixStream::connect(&path).unwrap();
+        assert!(sessions.lost_last());
+        assert_eq!(sessions.sessions.len(), 1);
+        assert!(!sessions.lost_last());
+        drop(replacement);
         assert!(sessions.lost_last());
         assert!(!sessions.lost_last());
     }

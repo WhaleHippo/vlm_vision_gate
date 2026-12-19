@@ -163,7 +163,26 @@ fn main() -> io::Result<()> {
                 _ => return Err(ErrorKind::InvalidData.into()),
             }
         }
-        if fds[0].revents != 0 {
+        // Report disconnects before accepting a replacement in the same poll.
+        // A FIN may follow unread command bytes. Finish reading that client
+        // before counting the new one, even if the line spans several reads.
+        let mut closing = false;
+        for (i, fd) in fds[2..].iter().enumerate().rev() {
+            let client = &mut clients[i];
+            match client.transfer(fd.revents) {
+                Ok(true) => client.dispatch(&sources, &mut counter, &supervisor)?,
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                _ => {
+                    clients
+                        .swap_remove(i)
+                        .notify(&supervisor, "control_close")?;
+                    continue;
+                }
+            }
+            closing |= fd.revents & POLLRDHUP != 0;
+        }
+        if fds[0].revents != 0 && !closing {
             match listener.accept() {
                 Ok((tcp, _)) => {
                     tcp.set_nonblocking(true)?;
@@ -184,17 +203,6 @@ fn main() -> io::Result<()> {
                         ErrorKind::WouldBlock | ErrorKind::ConnectionAborted
                     ) => {}
                 Err(err) => return Err(err),
-            }
-        }
-        for (i, fd) in fds[2..].iter().enumerate().rev() {
-            let client = &mut clients[i];
-            match client.transfer(fd.revents) {
-                Ok(true) => client.dispatch(&sources, &mut counter, &supervisor)?,
-                Err(err)
-                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                _ => clients
-                    .swap_remove(i)
-                    .notify(&supervisor, "control_close")?,
             }
         }
     }

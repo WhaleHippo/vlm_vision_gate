@@ -155,6 +155,7 @@ fn describe(sdp: &str, base: &str, video: &mut Video) -> InputResult<(String, u8
 #[derive(Default)]
 struct Rtp {
     seq: Option<u16>,
+    ssrc: Option<[u8; 4]>,
     previous: Option<u32>,
     ticks: i64,
     fragment: Option<usize>,
@@ -184,6 +185,7 @@ impl Rtp {
         {
             return Err("rtp_loss");
         }
+        self.ssrc = Some(packet[8..12].try_into().unwrap());
         let timestamp = u32::from_be_bytes(packet[4..8].try_into().unwrap());
         if let Some(prev) = self.previous.replace(timestamp) {
             if prev != timestamp && !self.unit.is_empty() {
@@ -255,18 +257,43 @@ impl Rtp {
     }
 }
 
-fn bye(mut data: &[u8]) -> bool {
-    while data.len() >= 4 && data[0] >> 6 == 2 {
+// RFC 3550 §6.6. Only a BYE listing the video SSRC ends playback. Check
+// the complete compound packet before accepting a match.
+fn bye(mut data: &[u8], ssrc: [u8; 4]) -> bool {
+    let mut matched = false;
+    while !data.is_empty() {
+        if data.len() < 4 || data[0] >> 6 != 2 {
+            return false;
+        }
         let size = 4 * (1 + u16::from_be_bytes([data[2], data[3]]) as usize);
         if size > data.len() {
             return false;
         }
+        let mut body = &data[4..size];
+        if data[0] & 32 != 0 {
+            let pad = data[size - 1] as usize;
+            if size != data.len() || pad == 0 || !pad.is_multiple_of(4) || pad > body.len() {
+                return false;
+            }
+            body = &body[..body.len() - pad];
+        }
         if data[1] == 203 {
-            return true;
+            let count = (data[0] & 31) as usize;
+            let Some((sources, reason)) = body.split_at_checked(4 * count) else {
+                return false;
+            };
+            if let Some(&length) = reason.first() {
+                let end = 1 + length as usize;
+                if end.next_multiple_of(4) != reason.len() || reason[end..].iter().any(|&b| b != 0)
+                {
+                    return false;
+                }
+            }
+            matched |= sources.chunks_exact(4).any(|id| id == ssrc);
         }
         data = &data[size..];
     }
-    false
+    matched
 }
 
 pub fn play(endpoint: &str, input: &mut Input) -> InputResult {
@@ -330,7 +357,7 @@ pub fn play(endpoint: &str, input: &mut Input) -> InputResult {
                     rtp.unit.clear();
                 }
             }
-            1 if bye(&data) => return video.drain(input, 0),
+            1 if rtp.ssrc.is_some_and(|ssrc| bye(&data, ssrc)) => return video.drain(input, 0),
             _ => {}
         }
     }
@@ -339,6 +366,28 @@ pub fn play(endpoint: &str, input: &mut Input) -> InputResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bye_matches_only_declared_sources_in_well_formed_rtcp() {
+        let ssrc = [0, 0, 0, 1];
+        let compound = [
+            128, 201, 0, 1, 0, 0, 0, 2, // receiver report
+            162, 203, 0, 4, 0, 0, 0, 2, 0, 0, 0, 1, // BYE for sources 2 and 1
+            2, b'o', b'k', 0, 0, 0, 0, 4, // reason and RTCP padding
+        ];
+        assert!(bye(&compound, ssrc));
+        assert!(!bye(&compound, [0, 0, 0, 3]));
+        for invalid in [
+            &[128, 203, 0, 0][..],                     // no source
+            &[129, 203, 0, 2, 0, 0, 0, 1],             // truncated packet
+            &[130, 203, 0, 1, 0, 0, 0, 1],             // missing second source
+            &[161, 203, 0, 1, 0, 0, 0, 1],             // bad padding
+            &[129, 203, 0, 2, 0, 0, 0, 1, 4, 1, 2, 3], // truncated reason
+            &[129, 203, 0, 1, 0, 0, 0, 1, 0],          // trailing fragment
+        ] {
+            assert!(!bye(invalid, ssrc));
+        }
+    }
 
     #[test]
     fn rtp_wrap_extension_padding_and_aggregation() {

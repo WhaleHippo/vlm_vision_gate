@@ -8,10 +8,13 @@ pub use audit::{
     AuditCommand, AuditInfo, AuditList, MAX_AUDITS, MAX_CONTROL_LINE, MAX_PROMPT_BYTES,
 };
 pub use buffer::{Buffer, MAX_RESULTS_BYTES, Role, image};
-pub use contract::{matches_response, response};
+pub use contract::{matches_response, response, valid_session_id};
 pub use socket::{Listener, MAX_PACKET, Packet, Socket};
 
 use std::io;
+
+/// Limit per axis for the original-resolution lossless WebP, not for IPC frames.
+pub const MAX_WEBP_DIMENSION: u32 = 16_384;
 
 fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)

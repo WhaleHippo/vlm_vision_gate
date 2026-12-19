@@ -1,5 +1,5 @@
 use crate::photo::ImageInfo;
-use gate_ipc::{MAX_AUDITS, MAX_RESULTS_BYTES, Packet};
+use gate_ipc::{MAX_AUDITS, MAX_RESULTS_BYTES, Packet, valid_session_id};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
@@ -106,7 +106,7 @@ impl Frame {
 
     fn valid(&self) -> bool {
         id(&self.source_id)
-            && id(&self.session_id)
+            && valid_session_id(&self.session_id)
             && (1..=MAX_AUDITS).contains(&self.results.len())
             && self.results.iter().enumerate().all(|(i, r)| {
                 r.valid()
@@ -133,12 +133,14 @@ impl Frame {
         Some((t.date().to_string(), stem))
     }
 
-    pub fn encode(self, image: ImageInfo) -> Result<Vec<u8>, &'static str> {
+    pub fn encode(
+        self,
+        image: ImageInfo,
+        saved_at: OffsetDateTime,
+    ) -> Result<Vec<u8>, &'static str> {
         let record = Record {
             frame: self,
-            saved_at: OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .map_err(|_| "time_failed")?,
+            saved_at: saved_at.format(&Rfc3339).map_err(|_| "time_failed")?,
             image,
         };
         let json = serde_json::to_vec(&record).map_err(|_| "json_failed")?;
