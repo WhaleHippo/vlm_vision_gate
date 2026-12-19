@@ -123,12 +123,41 @@ def read_pair(stream, storage):
     directory = storage / "clip" / result["session_id"] / result["request_id"]
     assert (directory / "result.json").read_bytes() == record
     assert (directory / "image.webp").read_bytes() == photo
+    check_webp(result, photo)
+    assert result["image"]["face_status"] in ("no_face", "blurred")
+    return result
+
+
+def check_webp(result, photo):
     assert photo[:4] == b"RIFF" and photo[8:16] == b"WEBPVP8L"
+    assert int.from_bytes(photo[4:8], "little") + 8 == len(photo)
     bits = int.from_bytes(photo[21:25], "little")
     size = ((bits & 16383) + 1, ((bits >> 14) & 16383) + 1)
     assert size == (result["image"]["width"], result["image"]["height"])
-    assert result["image"]["face_status"] in ("no_face", "blurred")
-    return result
+
+
+def verify_live(work):
+    log = (work / "log").read_text()
+    assert "request=null" not in log, "audit registration rejected"
+    registered = re.findall(
+        r'^gate-audit source="clip" session="([^"]+)" frame=(\d+) request="([^"]+)" registered$',
+        log, re.MULTILINE)
+    calls = re.findall(
+        r'^gate-vlm-client .* request_id="([^"]+)" elapsed_ms=\d+ result=ok$', log, re.MULTILINE)
+    assert calls and calls == [key for _, _, key in registered]
+    assert len(set(calls)) == len(calls)
+    storage = work / "storage"
+    for session, frame, key in registered:
+        folder = storage / "clip" / session / key
+        result = json.loads((folder / "result.json").read_bytes())
+        assert result["source_id"] == "clip" and result["session_id"] == session
+        assert result["frame_id"] == int(frame) and result["request_id"] == key
+        assert result["status"] == "ok" and result["verdict"] in ("pass", "fail", "unknown")
+        assert result["reason"].strip()
+        check_webp(result, (folder / "image.webp").read_bytes())
+    assert len(list(storage.rglob("result.json"))) == len(calls)
+    assert len(list(storage.rglob("image.webp"))) == len(calls)
+    return len(calls)
 
 
 class Player:
@@ -362,7 +391,6 @@ def run(args, work):
                                 raise RuntimeError(f"request {key} failed, inspect the gate log")
                         return saved and saved == pending and not any((work / "spool").iterdir())
                     wait(complete, 180)
-                    assert list(storage.rglob("result.json"))
                 else:
                     exercise(proc, work, ports, server, args.stage)
             finally:
@@ -381,8 +409,11 @@ def run(args, work):
         assert environment["GATE_PUBLISH_PASSWORD"] not in (work / "log").read_text()
         assert not (storage / "second").exists()
         assert not list((work / "spool").glob("*.pending"))
-        print(f"{args.stage} passed, HTTP fixture requests={server.calls}, "
-              f"saved pairs={len(list(storage.rglob('result.json')))}")
+        if args.stage == "live":
+            print(f"live passed, verified VLM responses and saved pairs={verify_live(work)}")
+        else:
+            print(f"{args.stage} passed, HTTP fixture requests={server.calls}, "
+                  f"saved pairs={len(list(storage.rglob('result.json')))}")
 
 
 if __name__ == "__main__":

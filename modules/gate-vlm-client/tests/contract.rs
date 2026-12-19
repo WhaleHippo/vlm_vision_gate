@@ -239,6 +239,29 @@ fn api_paths_and_codecs_match_the_same_padded_image_and_raw_answer() {
             assert!(auth.is_empty());
             assert_eq!(body["model"], "local/test");
             assert_eq!(body["stream"], false);
+            let output_format = if responses {
+                assert!(body.get("response_format").is_none());
+                assert_eq!(body["text"]["format"]["type"], "json_schema");
+                &body["text"]["format"]
+            } else {
+                assert!(body.get("text").is_none());
+                assert_eq!(body["response_format"]["type"], "json_schema");
+                &body["response_format"]["json_schema"]
+            };
+            assert_eq!(output_format["strict"], true);
+            assert_eq!(output_format["name"], "audit_verdict");
+            assert_eq!(
+                output_format["schema"],
+                json!({
+                    "type":"object",
+                    "properties": {
+                        "verdict":{"type":"string", "enum":["pass", "fail", "unknown"]},
+                        "reason":{"type":"string"}
+                    },
+                    "required":["verdict", "reason"],
+                    "additionalProperties":false
+                })
+            );
             let items = &body[if responses { "input" } else { "messages" }];
             assert_eq!(items.as_array().unwrap().len(), 1);
             assert_eq!(items[0]["role"], "user");

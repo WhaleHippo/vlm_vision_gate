@@ -153,21 +153,42 @@ impl Client {
         let url = self.format.data_url(msg, &buffers[0])?;
         drop(buffers);
         let prompt = &msg["prompt"];
+        // Request the exact shape at generation time. The audit node still
+        // validates the original answer, including nonblank reasons.
+        let format = json!({
+            "name": "audit_verdict",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "verdict": {"type": "string", "enum": ["pass", "fail", "unknown"]},
+                    "reason": {"type": "string"}
+                },
+                "required": ["verdict", "reason"],
+                "additionalProperties": false
+            }
+        });
         let body = match self.mode {
             Mode::Chat => json!({
                 "model": self.model, "stream": false,
+                "response_format": {"type": "json_schema", "json_schema": format},
                 "messages": [{"role": "user", "content": [
                     {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": url}}
                 ]}]
             }),
-            Mode::Responses => json!({
-                "model": self.model, "stream": false,
-                "input": [{"role": "user", "content": [
-                    {"type": "input_text", "text": prompt},
-                    {"type": "input_image", "image_url": url}
-                ]}]
-            }),
+            Mode::Responses => {
+                let mut format = format;
+                format["type"] = json!("json_schema");
+                json!({
+                    "model": self.model, "stream": false,
+                    "text": {"format": format},
+                    "input": [{"role": "user", "content": [
+                        {"type": "input_text", "text": prompt},
+                        {"type": "input_image", "image_url": url}
+                    ]}]
+                })
+            }
         };
         drop(url);
         let mut request = agent.post(self.endpoint.clone());

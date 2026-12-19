@@ -92,7 +92,7 @@ docker buildx build --platform linux/amd64 --load -t vision-gate:amd64 .
 python3 -B tests/container.py vision-gate:amd64 "$work/people.mp4" "$work/yunet.onnx"
 ```
 
-실제 VLM은 [로컬 서버 환경변수](d315aop.md#vlm-접속-주소와-모델-id)를 설정한 뒤 짧은 영상과 장면에 맞는 YAML을 사용한다. 아래 명령은 송출 없이 판정하며 `--keep`에는 새 경로를 지정한다. **임시 시험 경로에 원본 사진이 남을 수 있다.** 장면·해상도와 저장 결과를 대조한 뒤 시험 자료를 관리한다.
+실제 VLM은 [로컬 서버 환경변수](d315aop.md#vlm-접속-주소와-모델-id)를 설정한 뒤 짧은 영상과 장면에 맞는 YAML을 사용한다. 서버와 모델은 이미지 입력과 [JSON 스키마를 지정한 구조화 출력](audit.md#로컬-vlm의-openai-호환-api)을 지원해야 한다. 아래 명령은 송출 없이 판정하며 `--keep`에는 새 경로를 지정한다. 등록과 응답의 순서, 요청별 식별자·판정·근거와 무손실 WebP 해상도를 검사한다. **임시 시험 경로에 원본 사진이 남을 수 있다.** 장면과 저장 결과를 대조한 뒤 시험 자료를 관리한다.
 
 ```sh
 python3 tests/integration.py "$INPUT/clip.mp4" --stage live \

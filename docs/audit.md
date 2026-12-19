@@ -93,7 +93,10 @@ audit:
 | 사용자 메시지 | `messages[0].role`은 `user`, 입력 항목은 `messages[0].content` 배열 | `input[0].role`은 `user`, 입력 항목은 `input[0].content` 배열 |
 | 텍스트 | `type`은 `text`, 프롬프트는 `text` 필드 | `type`은 `input_text`, 프롬프트는 `text` 필드 |
 | 이미지 | `type`은 `image_url`, 데이터 URL은 `image_url.url` 필드 | `type`은 `input_image`, 데이터 URL은 `image_url` 필드에 문자열로 지정 |
+| [구조화 출력](https://developers.openai.com/api/docs/guides/structured-outputs) | `response_format.type`은 `json_schema`, 스키마 정의는 `response_format.json_schema`에 지정 | `text.format.type`은 `json_schema`, 스키마 정의는 `text.format`에 지정 |
 | 판정 내용 | `choices[0].message.content` 문자열 | `output` 배열에서 `type`이 `message`이고 `role`이 `assistant`인 응답의 `content`를 찾아 `output_text` 항목의 `text`를 읽는다. |
+
+모델이 JSON을 마크다운 코드 블록으로 감싸지 않도록 두 API 모두 `strict: true`로 `audit_verdict` 스키마를 요청한다. `verdict`는 `pass`, `fail`, `unknown` 중 하나이고 `reason`은 문자열이다. 두 필드는 필수이며 추가 필드는 허용하지 않는다. 서버가 스키마를 거부해도 요청을 바꿔 재전송하지 않는다. 공백뿐인 근거나 코드 블록 등 규격에 맞지 않는 답변은 그대로 거부한다.
 
 Responses의 `output`에는 추론 정보가 먼저 올 수 있다. [응답 구조](https://developers.openai.com/api/docs/guides/text)에 따라 항목의 유형을 확인하고, 완료된 답변에서 판정 문자열을 꺼낸다. 두 방식 모두 `gate-audit`가 이 문자열을 JSON으로 파싱하고 [판정 응답 규격](#판정-응답-규격)에 맞는지 검증한다.
 
