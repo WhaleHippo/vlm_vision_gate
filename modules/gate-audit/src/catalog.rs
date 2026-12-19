@@ -212,7 +212,10 @@ impl State {
                 }
                 self.audits = reordered;
             }
-            AuditCommand::List {} | AuditCommand::QueueClear {} => return Err("invalid_command"),
+            AuditCommand::List {}
+            | AuditCommand::QueueClear {}
+            | AuditCommand::Pause {}
+            | AuditCommand::Resume {} => return Err("invalid_command"),
         }
         Ok(())
     }

@@ -483,6 +483,10 @@ fn supervisor_lifecycle() {
     rig.start("side", 12);
     rig.audit("a", 13, &json!({"op":"audit_list"}));
     assert_eq!(rig.result(13, false)["error"], "audit_disabled");
+    rig.audit("a", 14, &json!({"op":"audit_pause"}));
+    assert_eq!(rig.result(14, false)["error"], "audit_disabled");
+    rig.audit("a", 15, &json!({"op":"audit_resume"}));
+    assert_eq!(rig.result(15, false)["error"], "audit_disabled");
     rig.finish();
 
     let mut rig = Fixture::launch(root.clone(), "front", true);
@@ -603,22 +607,24 @@ fn audit_serialization_disconnect_and_restart() {
     rig.audit("a", 6, &update);
     let lost = rig.forwarded(&update);
     rig.audit("b", 7, &clear);
+    rig.audit("a", 8, &json!({"op":"audit_resume"}));
     rig.quiet("audit");
     fs::write(rig.root.join("mock-version"), "3").unwrap();
     rig.crash("audit");
     assert_eq!(rig.result(6, false)["error"], "audit_unavailable");
     assert_eq!(rig.result(7, false)["error"], "audit_unavailable");
+    assert_eq!(rig.result(8, false)["error"], "audit_unavailable");
     assert_eq!(rig.recv("ingestfront", "unsubscribe")["route"], "audit");
     assert_eq!(rig.accept(), "audit");
     assert_eq!(rig.recv("filter", "audit_changed")["list_version"], 3);
     assert_eq!(rig.recv("ingestfront", "subscribe")["route"], "audit");
     rig.quiet("audit");
-    rig.audit("a", 8, &list);
+    rig.audit("a", 9, &list);
     let next = rig.forwarded(&list);
     rig.send("audit", &listed(&lost, 3));
     rig.quiet("control");
     rig.send("audit", &listed(&next, 3));
-    assert_eq!(rig.result(8, true)["list_version"], 3);
+    assert_eq!(rig.result(9, true)["list_version"], 3);
     rig.quiet("filter");
     rig.finish();
 }

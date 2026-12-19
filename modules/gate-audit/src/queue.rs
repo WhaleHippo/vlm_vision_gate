@@ -76,6 +76,7 @@ struct Fifo {
 pub struct Queue {
     fifo: Arc<Fifo>,
     usage: Arc<Mutex<Usage>>,
+    paused: bool,
     run: u128,
     seq: u64,
 }
@@ -113,6 +114,7 @@ pub fn channel() -> (Queue, Worker) {
         Queue {
             fifo: Arc::clone(&fifo),
             usage: Arc::default(),
+            paused: false,
             run,
             seq: 0,
         },
@@ -136,6 +138,12 @@ fn valid_images(m: &Value) -> bool {
 }
 
 impl Queue {
+    // The dispatcher serializes this with register(). The worker drains the
+    // FIFO independently and never consults the admission flag.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
     fn reserve(&self, config: &Config, bytes: usize) -> Result<Reservation, &'static str> {
         let mut usage = self.usage.lock().unwrap();
         if usage.count >= config.max_items || bytes > config.max_bytes - usage.bytes {
@@ -174,6 +182,9 @@ impl Queue {
         // gate-ipc already authenticated both FD tags, roles and RGB8 layouts.
         if !valid_images(&msg) {
             return Err("invalid_dimensions");
+        }
+        if self.paused {
+            return Err("audit_paused");
         }
         if scripts.is_empty() {
             return Err("no_prompts");

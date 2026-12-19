@@ -16,7 +16,13 @@ use std::{
 };
 
 fn manage(msg: &Value, catalog: &mut Catalog, queue: &mut queue::Queue) -> io::Result<Value> {
-    let command = serde_json::from_value(msg["audit"].clone())?;
+    let command: AuditCommand = serde_json::from_value(msg["audit"].clone())?;
+    if let Some(paused) = command.requested_pause() {
+        queue.set_paused(paused);
+        let mut reply = response(msg, None);
+        reply["paused"] = json!(paused);
+        return Ok(reply);
+    }
     if let AuditCommand::QueueClear {} = command {
         let (count, error) = queue.clear();
         let mut reply = response(msg, error);

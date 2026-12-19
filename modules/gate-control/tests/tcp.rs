@@ -229,6 +229,14 @@ fn audit_commands_validate_each_reply_and_hide_private_fields() {
             json!({"op":"audit_queue_clear"}),
             json!({"ok":false,"error":"spool_cleanup_failed","cleared_frames":1}),
         ),
+        (
+            json!({"op":"audit_pause"}),
+            json!({"ok":true,"paused":true}),
+        ),
+        (
+            json!({"op":"audit_resume"}),
+            json!({"ok":true,"paused":false}),
+        ),
     ] {
         writeln!(tcp, "{cmd}").unwrap();
         let req = mock.recv("command");
@@ -247,6 +255,8 @@ fn audit_commands_validate_each_reply_and_hide_private_fields() {
     }
 
     for (op, bad) in [
+        ("audit_pause", json!({"paused":false})),
+        ("audit_resume", json!({"paused":true})),
         ("audit_queue_clear", json!({"cleared_frames":-1})),
         (
             "audit_list",
@@ -275,6 +285,8 @@ fn audit_rejects_mixed_duplicate_and_oversized_fields_before_ipc() {
         r#"{"op":"audit_list","source_id":"front"}"#,
         r#"{"op":"audit_queue_clear","audit_id":"A"}"#,
         r#"{"op":"audit_queue_clear","source_id":"front"}"#,
+        r#"{"op":"audit_pause","source_id":"front"}"#,
+        r#"{"op":"audit_resume","paused":false}"#,
         r#"{"op":"audit_add","audit_id":"A","prompt":" "}"#,
         r#"{"op":"audit_add","audit_id":"A","prompt":"p","prompt":"q"}"#,
         r#"{"op":"audit_update","audit_id":"A","prompt":"p"}"#,

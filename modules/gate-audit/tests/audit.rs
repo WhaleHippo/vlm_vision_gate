@@ -174,6 +174,26 @@ impl Harness {
         msg["cleared_frames"].as_u64().unwrap()
     }
 
+    fn set_paused(&self, paused: bool) {
+        let op = if paused {
+            "audit_pause"
+        } else {
+            "audit_resume"
+        };
+        let msg = self.apply(json!({"op":op}));
+        assert_eq!(msg["paused"], paused);
+        for key in ["list_version", "audits", "cleared_frames"] {
+            assert!(msg.get(key).is_none());
+        }
+    }
+
+    fn rejected_while_paused(&self, session: u64, id: u64) {
+        let ack = self.register("front", session, id);
+        assert_eq!(ack["ok"], false);
+        assert_eq!(ack["error"], "audit_paused");
+        assert!(ack.get("request_id").is_none() && ack.get("list_version").is_none());
+    }
+
     fn send_frame(&self, source: &str, session: u64, id: u64) -> (Socket, Value) {
         let msg = json!({"type":"enqueue","source_id":source,"session_id":session.to_string(),
             "frame_id":id,"pts_ns":id*100,"original":image(16,8,50),"inference":image(16,8,48)});
@@ -575,6 +595,111 @@ fn all_calls_use_snapshot_from_registration_across_memory_disk_and_empty_catalog
     let resumed = h.enqueue(105);
     assert_eq!(resumed["list_version"], 7);
     h.finish(h.infer_for(&resumed, 1, changed), "door", 5);
+    h.shutdown();
+}
+
+#[test]
+fn pause_drains_memory_and_disk_with_their_prompts_but_releases_new_frames() {
+    let mut h = Harness::start(&[("AUDIT_QUEUE_MEMORY_BYTES", "1800")]);
+    let b = "private prompt B";
+    h.apply(json!({"op":"audit_add","audit_id":"B","prompt":b}));
+    let first = h.enqueue(101);
+    let active = h.infer(&first);
+    let memory = h.enqueue(102);
+    assert!(h.spool().is_empty());
+    let disk = h.enqueue(103);
+    let files = h.spool();
+    let fds = h.image_fds();
+    assert_eq!(files.len(), 1);
+    assert_eq!(fds.len(), 4);
+    h.set_paused(true);
+    h.rejected_while_paused(7, 104);
+    assert_eq!(h.spool(), files);
+    assert_eq!(h.image_fds(), fds);
+    assert_eq!(h.apply(json!({"op":"audit_list"}))["list_version"], 2);
+    h.apply(json!({"op":"audit_delete","audit_id":"B","revision":1}));
+    h.rejected_while_paused(8, 1);
+    assert!(accept(&h.vlm, QUIET).is_none());
+
+    h.finish(active, "door", 3);
+    h.finish(h.infer_for(&first, 2, b), "B", 1);
+    for ack in [memory, disk] {
+        h.finish(h.infer(&ack), "door", 3);
+        h.finish(h.infer_for(&ack, 2, b), "B", 1);
+    }
+    assert!(h.spool().is_empty());
+    h.rejected_while_paused(8, 2);
+    assert!(h.image_fds().is_empty());
+    h.set_paused(false);
+    let after = h.register("front", 8, 3);
+    assert_eq!(after["list_version"], 3);
+    h.finish(h.infer(&after), "door", 3);
+    assert!(accept(&h.vlm, QUIET).is_none());
+    h.shutdown();
+}
+
+#[test]
+fn clear_and_repeated_commands_preserve_pause_and_resume_obeys_existing_limits() {
+    let mut h = Harness::start(&[
+        ("AUDIT_QUEUE_MAX_ITEMS", "2"),
+        ("AUDIT_QUEUE_MEMORY_BYTES", "1"),
+    ]);
+    let active = h.infer(&h.enqueue(1));
+    h.enqueue(2);
+    h.set_paused(true);
+    assert_eq!(h.clear(), 1);
+    assert!(h.spool().is_empty());
+    h.rejected_while_paused(7, 3);
+    h.set_paused(true);
+    h.apply(json!({"op":"audit_delete","audit_id":"door","revision":3}));
+    h.rejected_while_paused(7, 4);
+    h.set_paused(false);
+    h.set_paused(false);
+    assert_eq!(h.register("front", 7, 5)["error"], "no_prompts");
+    h.apply(json!({"op":"audit_add","audit_id":"door","prompt":"test-only prompt"}));
+    let earlier = h.enqueue(6);
+    h.set_paused(true);
+    h.rejected_while_paused(7, 7);
+    h.set_paused(false);
+    let later = h.enqueue(8);
+    assert_eq!(h.register("front", 7, 9)["error"], "queue_full");
+    h.finish(active, "door", 3);
+    h.finish(h.infer(&earlier), "door", 4);
+    h.finish(h.infer(&later), "door", 4);
+    assert!(accept(&h.vlm, QUIET).is_none());
+    h.shutdown();
+}
+
+#[test]
+fn racing_registration_and_pause_or_resume_process_only_accepted_frames_in_order() {
+    let mut h = Harness::start(&[]);
+    let active = h.infer(&h.enqueue(1));
+    let mut accepted = vec![h.enqueue(2)];
+    for id in 3..11 {
+        // Both sockets may have work pending. Either ordering is valid for
+        // this frame. The next registration must see the acknowledged state.
+        let (socket, msg) = h.send_frame("front", 7, id);
+        let paused = id % 2 == 1;
+        h.set_paused(paused);
+        let ack = socket.recv().unwrap().msg;
+        assert!(matches_response(&msg, &ack));
+        if ack["ok"] == true {
+            accepted.push(ack);
+        } else {
+            assert_eq!(ack["error"], "audit_paused");
+        }
+        drop(socket);
+        if paused {
+            h.rejected_while_paused(7, id + 20);
+        } else {
+            accepted.push(h.enqueue(id + 20));
+        }
+    }
+    h.finish(active, "door", 3);
+    for ack in accepted {
+        h.finish(h.infer(&ack), "door", 3);
+    }
+    assert!(accept(&h.vlm, QUIET).is_none());
     h.shutdown();
 }
 

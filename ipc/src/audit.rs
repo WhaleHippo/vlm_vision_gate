@@ -30,6 +30,10 @@ pub enum AuditCommand {
     },
     #[serde(rename = "audit_queue_clear")]
     QueueClear {},
+    #[serde(rename = "audit_pause")]
+    Pause {},
+    #[serde(rename = "audit_resume")]
+    Resume {},
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -87,7 +91,18 @@ impl AuditCommand {
     }
 
     pub fn changes_list(&self) -> bool {
-        !matches!(self, Self::List {} | Self::QueueClear {})
+        matches!(
+            self,
+            Self::Add { .. } | Self::Update { .. } | Self::Delete { .. } | Self::Reorder { .. }
+        )
+    }
+
+    pub fn requested_pause(&self) -> Option<bool> {
+        match self {
+            Self::Pause {} => Some(true),
+            Self::Resume {} => Some(false),
+            _ => None,
+        }
     }
 
     /// Rebuild public replies from an allowlist. Never forward IPC metadata or prompts.
@@ -96,13 +111,15 @@ impl AuditCommand {
         let mut out = json!({"ok":ok});
         let clear = matches!(self, Self::QueueClear {});
         let cleanup_error = msg["error"] == "spool_cleanup_failed";
-        let expect_list = ok && !clear;
+        let expect_paused = self.requested_pause().filter(|_| ok);
+        let expect_list = ok && !clear && expect_paused.is_none();
         let expect_count = clear && (ok || cleanup_error);
         if (ok && msg.get("error").is_some())
             || (cleanup_error && !clear)
             || msg.get("list_version").is_some() != expect_list
             || msg.get("audits").is_some() != expect_list
             || msg.get("cleared_frames").is_some() != expect_count
+            || msg.get("paused").is_some() != expect_paused.is_some()
         {
             return None;
         }
@@ -115,7 +132,12 @@ impl AuditCommand {
             }
             out["error"] = json!(code);
         }
-        if expect_count {
+        if let Some(paused) = expect_paused {
+            if msg["paused"] != paused {
+                return None;
+            }
+            out["paused"] = json!(paused);
+        } else if expect_count {
             out["cleared_frames"] = json!(msg["cleared_frames"].as_u64()?);
         } else if expect_list {
             // Serde also accepts positional arrays for structs. The wire
@@ -237,6 +259,30 @@ mod tests {
         }
         let timeout = json!({"ok":false,"error":"audit_timeout"});
         assert_eq!(clear.public_result(&timeout), Some(timeout));
+    }
+
+    #[test]
+    fn pause_and_resume_require_the_requested_boolean_without_list_or_clear_fields() {
+        for (cmd, paused) in [
+            (AuditCommand::Pause {}, true),
+            (AuditCommand::Resume {}, false),
+        ] {
+            assert!(!cmd.changes_list());
+            let success = json!({"ok":true,"paused":paused});
+            assert_eq!(cmd.public_result(&success), Some(success));
+            let error = json!({"ok":false,"error":"audit_unavailable"});
+            assert_eq!(cmd.public_result(&error), Some(error));
+            for bad in [
+                json!({"ok":true}),
+                json!({"ok":true,"paused":!paused}),
+                json!({"ok":true,"paused":paused.to_string()}),
+                json!({"ok":true,"paused":paused,"list_version":1,"audits":[]}),
+                json!({"ok":true,"paused":paused,"cleared_frames":0}),
+                json!({"ok":false,"error":"audit_timeout","paused":paused}),
+            ] {
+                assert!(cmd.public_result(&bad).is_none());
+            }
+        }
     }
 
     #[test]

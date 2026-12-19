@@ -151,6 +151,24 @@ fn repeats_use_only_the_last_accepted_scene() {
 }
 
 #[test]
+fn pause_rejection_keeps_the_last_success_and_does_not_replay_the_candidate() {
+    let mut h = Harness::start("front");
+    h.frame(1, 1, 60);
+    let (s, p) = h.request(1);
+    s.send_msg(&success(&p)).unwrap();
+    h.frame(1, 2, 160);
+    let (s, p) = h.request(2);
+    s.send_msg(&response(&p.msg, Some("audit_paused"))).unwrap();
+    h.frame(1, 3, 60);
+    h.quiet();
+    h.frame(1, 4, 160);
+    let (s, p) = h.request(4);
+    s.send_msg(&success(&p)).unwrap();
+    h.quiet();
+    h.shutdown();
+}
+
+#[test]
 fn ack_rejection_disconnect_and_session_fencing() {
     let mut h = Harness::start("front");
     h.frame(7, 1, 50);
