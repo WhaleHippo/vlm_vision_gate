@@ -75,7 +75,7 @@ audit:
 
 ## 로컬 VLM의 OpenAI 호환 API
 
-[D52·D53](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 설정한 로컬 VLM의 OpenAI 호환 API 두 종류를 지원한다. **판정 요청 한 건은 선택한 경로로 한 번만 보낸다.** 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답에는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
+[D52~D54](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 로컬 VLM의 [호출 방식을 환경변수로 선택](d315aop.md#vlm-호출-방식-선택)한다. 기본값은 Chat Completions이며 Responses도 지원한다. **판정 요청 한 건은 선택한 경로로 한 번만 보낸다.** 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답에는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
 
 [vLLM의 OpenAI 호환 서버](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/)는 두 경로를 모두 제공한다. 실제로 사용하는 vLLM 버전과 모델에서 이미지 한 장과 텍스트를 함께 처리할 수 있는지 확인한다. Chat Completions에는 모델에 맞는 채팅 템플릿이 필요하다.
 
@@ -93,7 +93,7 @@ Responses의 `output`에는 추론 정보가 먼저 올 수 있다. [응답 구�
 
 HTTP 오류, 응답 기한 초과, 거부·미완료 응답, 판정 내용 누락이나 형식 오류는 [호출 실패](#판정-큐와-순차-처리)로 처리한다. 클라이언트의 자동 재시도를 끄고 다른 경로로 재전송하지 않는다. 오류를 기록한 뒤 다음 요청으로 넘어간다.
 
-경로 선택 방식과 기본값, 접속 주소, 모델 ID, 이미지 인코딩, 인증 방식과 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
+로컬 VLM의 접속 주소, 모델 ID, 이미지 인코딩, 인증 방식과 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
 
 ## 결과 예시
 

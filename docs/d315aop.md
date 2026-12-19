@@ -58,6 +58,18 @@ dpkg-query -W nvidia-l4t-core
 
 송출 제어 포트와 audit 프롬프트는 판정 소스를 바꾸지 않는다. 컨테이너를 교체하면 [미처리 대기 건](storage.md#판정-대기용-임시-파일)은 이어받지 않는다. 결과 마운트에 남은 기존 기록에는 원래 소스 ID와 보관 정책을 유지한다.
 
+## VLM 호출 방식 선택
+
+[D54](decisions.md#확정-사항)에 따라 [로컬 VLM의 OpenAI 호환 API](audit.md#로컬-vlm의-openai-호환-api)는 환경변수로 선택한다. **미지정 시 기본값은 Chat Completions**다. 아래 예시에서는 `gate-vlm-client`가 기동 시 `VLM_API_MODE`를 읽는다. 변수명과 허용값은 설계 제안이다.
+
+| Docker 실행 옵션 예시 | 호출 방식 | 요청 경로 |
+| --- | --- | --- |
+| `VLM_API_MODE` 생략 | Chat Completions | `POST /v1/chat/completions` |
+| `--env VLM_API_MODE=chat_completions` | Chat Completions | `POST /v1/chat/completions` |
+| `--env VLM_API_MODE=responses` | Responses | `POST /v1/responses` |
+
+빈 값이나 지원하지 않는 값을 명시하면 설정 오류로 처리하는 안이다. 이 경우 오류를 기록하고 판정을 시작하지 않는다. 송출 제어와 기존 기록의 만료 처리는 계속한다. 선택한 경로에서 호출이 실패해도 다른 경로로 재전송하지 않는다.
+
 ## 저장소와 연산 자원
 
 [입력 설정 예시](streaming.md#카메라와-비디오-설정-예시)의 `clip`은 호스트의 동영상 디렉터리를 컨테이너의 `/media/input`에 읽기 전용으로 마운트하는 안이다. 입력 파일은 판정 결과 보관 경로와 분리하고 만료 정리 대상에서 제외한다. `feed`는 장치에서 설정된 RTSP 입력 주소로 접속한다.
@@ -122,6 +134,7 @@ release 테스트와 로그로 YAML 검증, 입력 선택, 표본 비교, 지연
 
 [OpenAI 호환 API](audit.md#로컬-vlm의-openai-호환-api)의 두 경로는 요청·응답 예시로 각각 시험한다.
 
+- [호출 방식 설정](#vlm-호출-방식-선택)을 생략한 경우와 두 값을 각각 지정한 경우에 표의 요청 경로를 확인한다. 빈 값이나 오타가 있으면 VLM 호출 없이 설정 오류를 기록하는지도 확인한다.
 - Chat Completions와 Responses에 같은 판정 내용을 담은 응답 예시를 사용한다. 요청마다 선택한 경로로만 이미지 한 장과 프롬프트가 전송되고, 두 방식에서 같은 판정 내용과 원래 요청 ID가 복원되어야 한다.
 - Responses에서는 `output`의 첫 항목이 `reasoning`이고 뒤에 `message`가 있는 예시도 확인한다.
 - HTTP 오류, 시간 초과, 빈 응답, 거부 또는 미완료 응답이 오면 같은 요청을 재시도하거나 다른 경로로 보내지 않는다. 해당 요청은 파일을 만들지 않고 다음 판정으로 넘어간다.
