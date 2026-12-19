@@ -206,7 +206,9 @@ fn audit_changes_recheck_static_frames_and_fence_delayed_acknowledgements() {
     h.audit_changed(3);
     h.frame(1, 5, 80);
     h.quiet();
-    old.send_msg(&success(&pending)).unwrap();
+    let mut stale = success(&pending);
+    stale["list_version"] = json!(2);
+    old.send_msg(&stale).unwrap();
     let (s, p) = h.request(5);
     s.send_msg(&response(&p.msg, Some("no_prompts"))).unwrap();
 
@@ -223,6 +225,42 @@ fn audit_changes_recheck_static_frames_and_fence_delayed_acknowledgements() {
     h.frame(1, 8, 80);
     h.quiet();
     h.shutdown();
+}
+
+#[test]
+fn registration_under_the_new_list_is_the_baseline_in_either_delivery_order() {
+    for notice_first in [true, false] {
+        let mut h = Harness::start("front");
+        h.frame(1, 1, 80);
+        let (s, p) = h.request(1);
+        let mut ack = success(&p);
+        ack["list_version"] = json!(4);
+        if notice_first {
+            h.audit_changed(4);
+            h.quiet();
+            s.send_msg(&ack).unwrap();
+        } else {
+            s.send_msg(&ack).unwrap();
+            h.quiet();
+            h.audit_changed(4);
+        }
+        h.quiet();
+        h.frame(1, 2, 80);
+        h.quiet();
+
+        // A genuinely newer list must still recheck the same scene.
+        h.audit_changed(5);
+        h.quiet();
+        h.frame(1, 3, 80);
+        let (s, p) = h.request(3);
+        h.audit_changed(6);
+        h.quiet();
+        // An older peer's unversioned ACK belongs to the submitted version.
+        s.send_msg(&success(&p)).unwrap();
+        h.frame(1, 4, 80);
+        let _pending = h.request(4);
+        h.shutdown();
+    }
 }
 
 #[test]
