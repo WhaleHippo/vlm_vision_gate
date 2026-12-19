@@ -4,3 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+gate-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+image.workspace = true
+h264r = { version = "0.2", features = ["encoder"] }
+[dev-dependencies]
+rust_h264 = "0.6.1"

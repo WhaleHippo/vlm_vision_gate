@@ -1,0 +1,141 @@
+use super::{Role, invalid};
+use serde_json::{Value, json};
+use std::io;
+
+const KEY: &[&str] = &["source_id", "session_id", "frame_id"];
+const COMMAND: &[&str] = &["connection_id", "command_id"];
+const DETECT: &[&str] = &[
+    "source_id",
+    "session_id",
+    "frame_id",
+    "purpose",
+    "detection_id",
+];
+const STORE: &[&str] = &["source_id", "session_id", "frame_id", "request_id"];
+
+fn contract(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match kind {
+        "configure" => ("ready", &[]),
+        "shutdown" => ("stopped", &[]),
+        "command" => ("command_result", COMMAND),
+        "detect" => ("detect_result", DETECT),
+        "enqueue" => ("enqueue_result", KEY),
+        "infer" => ("infer_result", &["request_id"]),
+        "store" => ("store_result", STORE),
+        _ => return None,
+    })
+}
+
+/// Create the response envelope. Add the success payload before sending.
+pub fn response(request: &Value, error: Option<&str>) -> Value {
+    let (kind, keys) =
+        contract(request["type"].as_str().unwrap_or_default()).expect("request with a response");
+    let mut reply = json!({"version":1,"type":kind,"ok":error.is_none()});
+    for &key in keys {
+        reply[key] = request[key].clone();
+    }
+    if let Some(err) = error {
+        reply["error"] = json!(err);
+    }
+    reply
+}
+
+pub fn matches_response(request: &Value, reply: &Value) -> bool {
+    let kind = request["type"].as_str().unwrap_or_default();
+    if kind == "configure" && reply["type"] == "stream_state" {
+        return ["generation", "source_id"]
+            .iter()
+            .all(|&k| !request[k].is_null() && request[k] == reply[k]);
+    }
+    contract(kind).is_some_and(|(expected, keys)| {
+        reply["type"] == expected
+            && keys
+                .iter()
+                .all(|&k| !request[k].is_null() && request[k] == reply[k])
+    })
+}
+
+fn text(msg: &Value, key: &str) -> bool {
+    msg[key].as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
+    let ty = msg["type"]
+        .as_str()
+        .ok_or_else(|| invalid("missing type"))?;
+    if msg["version"].as_u64() != Some(1) {
+        return Err(invalid("unsupported version"));
+    }
+    let ids: &[&str] = match ty {
+        "configure" | "ready" | "shutdown" | "stopped" => &[],
+        "control_open" | "control_close" => &["connection_id"],
+        "command" | "command_result" => COMMAND,
+        "subscribe" | "unsubscribe"
+            if matches!(msg["route"].as_str(), Some("stream" | "audit")) =>
+        {
+            &["source_id"]
+        }
+        "input_state"
+            if matches!(
+                msg["state"].as_str(),
+                Some("ready" | "disconnected" | "ended" | "error")
+            ) =>
+        {
+            &["source_id"]
+        }
+        "stream_state" => &["source_id", "generation"],
+        "frame" | "enqueue" | "enqueue_result" => KEY,
+        "detect" | "detect_result"
+            if matches!(msg["purpose"].as_str(), Some("stream" | "storage")) =>
+        {
+            DETECT
+        }
+        "store" | "store_result" | "infer" => STORE,
+        "infer_result" => &["request_id"],
+        _ => return Err(invalid("unsupported packet type or route")),
+    };
+    for &k in ids {
+        if match k {
+            "generation" | "frame_id" => !msg[k].is_u64(),
+            _ => !text(msg, k),
+        } {
+            return Err(invalid("missing identifier"));
+        }
+    }
+    if ty.ends_with("_result") || matches!(ty, "ready" | "stopped" | "stream_state") {
+        match msg["ok"].as_bool() {
+            Some(false) if text(msg, "error") => {}
+            Some(true) => match ty {
+                "enqueue_result" if !text(msg, "request_id") => {
+                    return Err(invalid("missing request_id"));
+                }
+                "infer_result" if !msg["text"].is_string() => return Err(invalid("missing text")),
+                "detect_result" if !msg["faces"].is_array() => {
+                    return Err(invalid("missing faces"));
+                }
+                _ => {}
+            },
+            _ => return Err(invalid("invalid response")),
+        }
+    }
+    let roles: &[Role] = match ty {
+        "frame" | "store" | "detect" => &[Role::Original],
+        "infer" => &[Role::Inference],
+        "enqueue" => &[Role::Original, Role::Inference],
+        _ => &[],
+    };
+    if !roles.is_empty()
+        && !msg
+            .get("pts_ns")
+            .is_some_and(|v| v.is_null() || v.is_i64() || v.is_u64())
+    {
+        return Err(invalid("missing or invalid pts_ns"));
+    }
+    if ty == "detect" && !msg["deadline_ns"].is_u64()
+        || ty == "infer"
+            && (!text(msg, "prompt") || msg["timeout_seconds"].as_u64().unwrap_or(0) == 0)
+    {
+        return Err(invalid("invalid task parameters"));
+    }
+    Ok(roles)
+}

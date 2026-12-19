@@ -133,3 +133,27 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 8. 어느 입력에서든 한쪽 큐가 찼다는 이유로 입력 읽기를 늦추지 않는다. 입력이 정상 종료되거나 끊겨도 이미 판정 큐에 등록한 건은 처리한다. 내부 IPC 연결이 끊기면 해당 연결에서 인계가 끝나지 않은 요청과 잔여 FD를 정리한다.
 
 이 방식에도 디코더 출력 복사와 GPU 전송 비용이 남을 수 있다. Jetson 전용 버퍼 공유는 장치 이식 시 검토할 항목이다.
+
+## 구현된 v1 연결과 필드
+
+[gate-ipc](../ipc/src/lib.rs)는 Linux에서 패킷 하나를 최대 65536바이트로 제한한다. 관리 연결은 `Socket::pair()`로 만들고 자식 측을 `Command::stdin(child.into_stdio())`로 넘긴다. 자식은 `Socket::management()?`로 열고 첫 `configure`를 읽는다. 관리 연결 단절은 종료로 처리한다. 데이터 수신자는 전용 경로에 `Listener::bind`한 뒤 준비를 알린다. 송신자는 `Socket::connect`를 사용한다. 프레임 경로는 구독마다 지속 연결, 나머지 작업은 요청별 새 연결도 허용한다. 수신자는 EOF 후 다음 연결도 수락한다. I/O 대기에는 시간 제한 또는 종료 시 `shutdown()`을 사용한다.
+
+관리 패킷의 추가 필드는 모두 최상위에 있다. 소켓 경로는 감독자가 전용 디렉터리 아래에 배정한다. 파일 경로나 세션 식별자에는 안전한 ASCII 영숫자와 `_-`를 사용하고 ID는 64바이트 이내로 둔다.
+
+| 대상 | configure 필드 |
+| --- | --- |
+| control | `sources`는 등록된 ID 문자열 배열 |
+| ingest | `source_id`, `kind`, `adapter`, `endpoint`, `audit`(불리언). 판정 경로가 준비된 경우만 `audit:true`로 배정하고 ready 직후 audit 구독을 보낸다. 이 경우 첫 구독을 받은 뒤 디코딩한다. |
+| filter | `source_id`, `listen`, `audit_socket` |
+| audit | `source_id`, `listen`, `vlm_socket`, `storage_socket` |
+| vlm-client, yunet | `listen` |
+| storage | `listen`, `yunet_socket` |
+| stream | 시작과 변경 모두 `source_id`, `listen`, `yunet_socket`, `generation`, `long_edge_px`, `bitrate_bps`, `fps`. 게시 경로는 /와 소스 ID를 연결한다. |
+
+- `subscribe`에는 `source_id`, `route`, `socket`(해당 수신자의 listen)을 넣는다. `unsubscribe`에는 앞 두 필드만 넣는다. `input_state.state`는 `ready`, `disconnected`, `error`, `ended` 중 하나다. 세션 ID는 새 세션마다 단조 증가하는 CLOCK_MONOTONIC 나노초의 10진수 문자열로 보낸다.
+- `command`, `command_result`는 외부 요청과 응답 필드에 공통 헤더와 두 ID를 붙인다. `stream_state`는 소스와 설정 번호, 성공 시 경로와 전체 설정 3개, 실패 시 error와 restored를 포함한다. 초기 준비에서만 `ready`를 보낸다. 게시 중 장애로 재시작이 필요하면 stream 프로세스가 실패 종료한다.
+- `Socket::send_msg(&msg)`와 `send(&msg, &[&buffer])`는 version 생략 시 1을 넣는다. 수신한 `Packet`에는 `msg`와 순서대로 매핑한 `buffers`가 있다. `response(&request, None)`은 성공 응답의 헤더와 식별자를 만든다. 반환값에 필수 결과를 추가한다. 오류 시 두 번째 인수로 `Some("사유 코드")`를 사용한다. 응답은 `matches_response`와 현재 요청 상태를 함께 검사한다. faces는 음이 아닌 정수 좌표 배열이다.
+- `image(width,height,stride)`는 RGB8의 다섯 필드를 만든다. `Buffer::new(&msg, role, &pixels)`에 완성한 요청 JSON과 행 패딩 포함 바이트를 넣는다. `Role::Original`은 frame, detect, store 및 enqueue의 첫 FD, `Role::Inference`는 infer와 enqueue의 둘째 FD다. 크기가 같아도 둘을 따로 만든다. 프레임 키·역할·레이아웃을 memfd 이름으로 대조하므로 /proc이 필요하다. `bytes()`는 읽기 전용이다. 식별 가능한 작업 요청의 FD 오류에는 수신 함수가 invalid_buffer를 회신한 뒤 오류를 반환한다.
+- `store`에는 [판정 예시](audit.md#결과-예시)의 모든 필드와 원본 레이아웃, pts_ns를 넣는다. `infer_result.text`는 추출한 원문 그대로의 문자열이다. 작업별 예시는 [패킷 시험](../ipc/src/socket.rs)을 참조한다.
+
+기동 환경의 기본 경로는 `GATE_CONFIG_DIR=/etc/vision-gate`(sources.yaml, audit.yaml, storage.yaml, mediamtx.yml, yunet.onnx), `GATE_RUN_DIR=/run/vision-gate`, `GATE_TUNNEL_SOCKET=/run/vision-tunnel/register.sock`, `AUDIT_SPOOL_DIR=/var/spool/vision-gate/audit`, `AUDIT_STORAGE_DIR=/var/lib/vision-gate/audit`이다. `GATE_CONTROL_ADDR=127.0.0.1:8555`, `GATE_RTSP_ADDR=127.0.0.1:8554`는 루프백만 사용한다. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`는 게시용 Basic 인증에 사용한다. `GATE_RESULT_ADDR`는 내부망 주소와 포트로 명시하고 미지정 시 수신 포트를 닫는다. 호스트 시험에서만 마운트를 대신할 전용 디렉터리를 `GATE_TEST_STORAGE_DIR`로 지정할 수 있다.

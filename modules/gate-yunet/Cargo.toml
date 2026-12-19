@@ -4,3 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+gate-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28"
+image = { workspace = true, features = ["jpeg", "png"] }
