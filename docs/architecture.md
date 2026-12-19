@@ -57,8 +57,8 @@ flowchart TB
     subgraph box["단일 컨테이너"]
         I["gate-ingest<br/>입력 구분 · 디코딩"]
         I -->|"송출 요청 채널"| S["gate-stream<br/>블러 · 인코딩"]
-        S -->|"10~30 FPS"| M["MediaMTX"]
-        S <-->|"채널당 10 FPS"| Y["gate-yunet<br/>CPU 얼굴 검출"]
+        S -->|"입력과 요청 중 낮은 FPS"| M["MediaMTX"]
+        S <-->|"채널당 최대 10 FPS"| Y["gate-yunet<br/>CPU 얼굴 검출"]
         I -->|"선택한 입력당 초당 0.5~1장"| F["gate-filter<br/>변화 비교 · 크기 조정"]
         F -->|"판정용 이미지와 원본"| A["gate-audit<br/>프롬프트 결합 · 응답 검증"]
         A -->|"결과와 원본"| D["gate-storage<br/>사진 블러 · 보관 관리"]
@@ -94,7 +94,7 @@ flowchart TB
 
 | 단계 | `front` | `side` |
 | --- | --- | --- |
-| 입력 예시 | 1600×1200 | 1080×1920 |
+| 입력 예시 | 1600×1200, 30 FPS | 1080×1920, 20 FPS |
 | 중계 | `/front`에 640×480, 30 FPS, 1 Mbps | `/side`에 360×640, 20 FPS, 1 Mbps |
 | 스트리밍용 CPU YuNet | 초당 10회 검출, 보통 다음 2장에 좌표 재사용 | 초당 10회 검출, 보통 다음 1장에 좌표 재사용 |
 | 검사 후보 | 1~2초마다 블러 전 원본 한 장을 직전 표본과 비교 | 후보를 보내지 않음 |
@@ -116,7 +116,7 @@ sequenceDiagram
     participant D as gate-storage
     par 송출 요청 채널
         I->>S: 송출할 프레임
-        opt 100ms 구간의 첫 프레임
+        opt 10 FPS 이하이거나 100ms 구간의 첫 프레임
             S->>Y: 중계용 검출 요청
             Y-->>S: 얼굴 좌표 또는 상태
         end
