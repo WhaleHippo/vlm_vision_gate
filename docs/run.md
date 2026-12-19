@@ -20,7 +20,7 @@ cargo test --workspace --release --locked
 ## 설정과 마운트
 
 1. 호스트 전용 디렉터리에 [sources.yaml](../deploy/sources.yaml), [audit.yaml](../deploy/audit.yaml), [mediamtx.yml](../deploy/mediamtx.yml)을 복사한다. 문 개폐 프롬프트는 시험 예시다. [운영 기준](decisions.md#보류한-질문)은 운영자가 작성한다. 기록 만료 기준은 [storage.yaml](storage.md#보관-기간-설정안)로 바꾼다.
-2. [OpenCV Zoo의 CPU용 YuNet 모델](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)에서 `face_detection_yunet_2023mar.onnx`를 같은 디렉터리의 `yunet.onnx`로 준비한다. 예시 SHA-256은 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`다. 모델과 해당 고지문은 배포 환경에서 관리한다. **얼굴이 없거나 검출·블러에 실패하면 블러 전 영상과 사진을 사용한다.**
+2. [YuNet 모델과 검출 해상도](#yunet-모델과-검출-해상도)를 확인하고 2023mar 또는 2026may 중 하나를 같은 디렉터리에 `yunet.onnx`로 준비한다. 모델과 해당 고지문은 배포 환경에서 관리한다. **얼굴이 없거나 검출·블러에 실패하면 블러 전 영상과 사진을 사용한다.**
 3. 입력 ID는 영숫자, 밑줄, 하이픈으로 1~64바이트다. [카메라와 비디오 설정 예시](streaming.md#카메라와-비디오-설정-예시)에 맞춰 sources.yaml을 작성하고 같은 이름을 mediamtx.yml의 paths에 등록한다. 카메라는 V4L2(RGB3, MJPG, YUYV), 파일은 H.264 AVC1 MP4, 네트워크는 H.264 RTSP over TCP를 사용한다. V4L2 장치만 필요한 경우 `--device=/dev/video0`처럼 지정한다. 단일 원본 RGB 버퍼 상한은 64 MiB다. 녹화가 끝나면 자동으로 다시 열지 않는다.
 4. `VLM_BASE_URL`에 [로컬 또는 외부 서버의 HTTP 주소](d315aop.md#vlm-접속-주소와-모델-id)를 지정한다. `VLM_MODEL_ID`에는 이미지 입력을 지원하는 모델 ID를, 인증이 필요하면 `VLM_API_KEY`에는 키를 지정한다. [두 API와 이미지 형식](d315aop.md#vlm-호출-방식-선택)을 확인한다. 호스트 내부망 IP와 방화벽에서만 결과 포트를 허용한다. 결과 포트는 인증 없이 사진과 판정을 전송한다. `GATE_RESULT_ADDR`를 생략하면 결과 TCP 수신을 시작하지 않는다.
 5. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`를 기동 시 환경변수로 전달한다. 감독자가 MediaMTX에 게시 전용 사용자를 추가한다. 사용자 이름에 `any`와 콜론을 사용하지 않는다. 인증값을 YAML이나 이미지에 넣지 않는다. 제어와 재생은 루프백만 허용하며 재생에는 인증이 필요 없다.
@@ -52,6 +52,19 @@ docker run --network host --stop-timeout 15 \
 
 배포 이미지의 `gate-audit`만 실행 파일의 setgid 비트로 전용 GID 60001을 받아 `/var/spool/vision-gate`를 통과할 수 있다. 이 그룹을 `--group-add`로 공유하지 않는다. 일반 실행 계정이 대기 경로에 접근할 수 있으면 감독자가 기동을 거부한다. `nosuid`나 컨테이너 전체의 `no-new-privileges` 등으로 setgid 적용이 막히면 판정 노드가 대기 경로를 열지 못한다. `audit.yaml`과 설정 디렉터리는 UID 1000으로 읽을 수 있게 한다.
 
+## YuNet 모델과 검출 해상도
+
+[OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)의 두 모델은 같은 학습 가중치를 사용한다. 2026may는 2023mar의 입력 높이와 너비를 가변으로 내보낸 모델이다. `gate-yunet`은 `/etc/vision-gate/yunet.onnx`의 ONNX 입력 규격을 읽어 송출과 저장에 사용할 처리 방식을 자동으로 선택한다.
+
+| 모델 파일 | 얼굴 검출 입력 | 1920×1080 원본 예시 |
+| --- | --- | --- |
+| [face_detection_yunet_2023mar.onnx](https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx) | 긴 변을 640px로 맞추고 종횡비를 유지해 640×640 중앙에 배치한다. | 640×360으로 축소하고 위아래에 140px씩 채운다. |
+| [face_detection_yunet_2026may.onnx](https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2026may.onnx) | 원본 픽셀을 그대로 사용한다. 필요한 경우 오른쪽과 아래에만 여백을 추가해 각 변을 32의 배수로 맞춘다. | 1920×1080을 유지하고 아래에 8줄만 채운다. 검출 좌표는 원본 범위로 제한한다. |
+
+모델을 바꾸려면 호스트의 `$CONFIG/yunet.onnx`를 교체하고 컨테이너를 재시작한다. 이미지 재빌드나 추가 설정은 필요 없다. 두 모델 모두 CPU에서 실행하며 [송출 해상도와 VLM 입력 크기](architecture.md#입력-해상도와-처리-크기)는 별도로 정한다.
+
+**2026may는 CPU 부하가 높아도 해상도를 낮추지 않는다.** 고해상도에서는 메모리와 처리 시간이 늘어날 수 있다. [검출 기한](#구현-기본값과-한도)을 넘기면 해당 영상이나 사진에 블러가 적용되지 않을 수 있으므로 실제 장치와 입력 해상도에서 확인한다.
+
 ## 구현 기본값과 한도
 
 아래 값은 이 버전의 구현 선택이다. [확정 요구사항](decisions.md)과 [현장 조정이 필요한 전처리](preprocessing.md)를 구분해 적용한다.
@@ -61,7 +74,7 @@ docker run --network host --stop-timeout 15 \
 | 입력 | 소켓에서 수신 대기 중인 한 장을 포함해 구독 경로별 3장·64 MiB까지 대기한다. 판정 표본 간격은 500ms다. |
 | 선별 | 최대 160×90 RGB 축소본에서 노출 변화량을 보정한다. 한 채널 이상이 16 이상 변한 픽셀이 0.15% 미만이면 유사 장면으로 본다. 99.5% 이상이 검거나 하얗게 포화된 장면은 건너뛴다. |
 | 판정 | 위 실행 예시의 1,024건·8 GiB, 메모리 1 GiB가 기본 대기 한도다. 총한도를 낮추면 메모리 기본값도 그 안으로 제한된다. |
-| 얼굴 처리 | YuNet 입력은 640×640, 점수 기준은 0.8, NMS 기준은 0.3이다. 검출 기한은 송출 85ms, 사진 1초다. |
+| 얼굴 처리 | [모델별 입력 크기](#yunet-모델과-검출-해상도)를 사용한다. 점수 기준은 0.8, NMS 기준은 0.3이다. 검출 기한은 송출 85ms, 사진 1초다. |
 | 송출 | 원본보다 확대하지 않고 H.264 4:2:0에 맞춰 양 변을 짝수로 조정한다. 실제 출력은 한 변 16,384px 이하, 총 픽셀 수 4096×2160 이하다. |
 | 저장과 결과 전송 | 저장 큐는 8건·128 MiB다. 결과 TCP는 최대 64개 연결, 연결별 4건·256 MiB, 전송 기한 5초다. 보관 설정을 매초 확인하고 시작·변경·복구 시와 5분 간격으로 정리한다. |
 
@@ -143,10 +156,16 @@ python3 tests/integration.py "$INPUT/clip.mp4" --stage live \
   --audit "$CONFIG/audit.yaml" --yunet "$CONFIG/yunet.onnx" --keep "$work/live"
 ```
 
-실제 CPU 검출 시험은 위 모델에 더해 [scikit-image의 NASA 사진](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut)을 사용한다. 이 두 파일은 저장소나 배포 이미지에 포함하지 않는다.
+실제 CPU 검출 시험은 위에서 받은 2023mar와 별도 디렉터리에 준비한 2026may에 같은 [scikit-image의 NASA 사진](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut)을 사용한다. 두 모델과 사진은 저장소나 배포 이미지에 포함하지 않는다. 가로·세로 방향과 해상도를 바꾸며 송출과 저장에서 검출한 얼굴 좌표를 원본과 대조한다.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/astronaut.png -o "$work/astronaut.png"
 echo "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5  $work/astronaut.png" | sha256sum -c -
 YUNET_TEST_DIR="$work" cargo test -p gate-yunet --release --locked -- --ignored
+
+mkdir -p "$work/2026may"
+cp "$work/astronaut.png" "$work/2026may/astronaut.png"
+curl -fsSL https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2026may.onnx -o "$work/2026may/yunet.onnx"
+echo "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0  $work/2026may/yunet.onnx" | sha256sum -c -
+YUNET_TEST_DIR="$work/2026may" cargo test -p gate-yunet --release --locked -- --ignored
 ```
