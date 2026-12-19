@@ -27,7 +27,7 @@ dpkg-query -W nvidia-l4t-core
 | --- | --- |
 | D315AOP 호스트 | 지정 BSP와 장치 드라이버, 컨테이너 실행 환경, SSH 서버와 [터널 등록 명령](streaming.md#ssh-터널-종료-감지안), 이미 실행 중인 로컬 VLM 제공 |
 | 단일 컨테이너 | 송출 제어용 `gate-control`을 포함한 [Rust 바이너리 9종](../modules/README.md), CPU 전용 YuNet 실행 환경, MediaMTX |
-| 실행 시 주입 | 입력 설정, 판정 소스 ID 한 개, audit YAML, 판정 큐 용량, 보관 기간, YuNet 가중치, MediaMTX 설정, [VLM 접속 주소와 모델 ID](#vlm-접속-주소와-모델-id), [호출 방식](#vlm-호출-방식-선택)과 필요한 인증 정보 |
+| 실행 시 주입 | 입력 설정, 판정 소스 ID 한 개, audit YAML, 판정 큐 용량, 보관 기간, YuNet 가중치, MediaMTX 설정, [VLM 접속 주소와 모델 ID](#vlm-접속-주소와-모델-id), [호출 방식](#vlm-호출-방식-선택)과 [선택적 API 키](#vlm-api-인증) |
 | 호스트 SSD/HDD | [판정 결과와 입력 해상도 사진](storage.md)을 담을 전용 디렉터리를 컨테이너에 읽기·쓰기 마운트 |
 | 외부 클라이언트 | [스트리밍용 SSH 세션](streaming.md)에서 제어·재생 포트를 포워딩하고 시청 전용 세션에서는 재생 포트만 포워딩한다. 판정 결과는 내부망에서 장치의 결과 포트에 직접 접속해 받는다. |
 
@@ -82,6 +82,17 @@ dpkg-query -W nvidia-l4t-core
 | `--env VLM_API_MODE=responses` | Responses | `POST /v1/responses` |
 
 빈 값이나 지원하지 않는 값을 명시하면 설정 오류로 처리하는 안이다. 이 경우 오류를 기록하고 판정을 시작하지 않는다. 송출 제어와 기존 기록의 만료 처리는 계속한다. 선택한 경로에서 호출이 실패해도 다른 경로로 재전송하지 않는다.
+
+## VLM API 인증
+
+[D56](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 Chat Completions와 Responses에 같은 인증 규칙을 적용한다.
+
+- **키 지정** — `VLM_API_KEY`에는 키 값만 넣는다. 클라이언트가 요청에 `Authorization: Bearer <키>` 헤더를 추가한다.
+- **키 미지정** — `Authorization` 헤더를 생략한다. 빈 문자열도 미지정으로 처리하는 안이다.
+
+호스트 셸에 `VLM_API_KEY`를 환경변수로 설정했다면 [Docker 실행 옵션](https://docs.docker.com/reference/cli/docker/container/run/)에 `--env VLM_API_KEY`만 추가해 값을 전달한다. 실제 키는 저장소, 이미지, audit YAML이나 로그에 남기지 않는다.
+
+이 프로젝트의 클라이언트는 `VLM_API_KEY`를 읽는다. [vLLM 서버의 `VLLM_API_KEY` 또는 `--api-key`](https://docs.vllm.ai/en/stable/usage/security/)는 서버 운영자가 별도로 설정한다. 이 키는 송출 제어, 영상 재생과 판정 결과 수신에 사용하지 않는다.
 
 ## 저장소와 연산 자원
 
@@ -149,6 +160,7 @@ release 테스트와 로그로 YAML 검증, 입력 선택, 표본 비교, 지연
 
 - [접속 주소와 모델 ID](#vlm-접속-주소와-모델-id)를 지정하고 기본 주소 끝의 슬래시 유무에 관계없이 두 API의 최종 주소에 `/v1`이 한 번만 들어가는지 확인한다. 각 요청의 `model`은 지정한 값과 일치해야 한다. 주소나 모델 ID가 없으면 호출하지 않아야 한다.
 - [호출 방식 설정](#vlm-호출-방식-선택)을 생략한 경우와 두 값을 각각 지정한 경우에 표의 요청 경로를 확인한다. 빈 값이나 오타가 있으면 VLM 호출 없이 설정 오류를 기록하는지도 확인한다.
+- 두 API에서 각각 `VLM_API_KEY`를 지정했을 때 `Authorization` 헤더가 Bearer 형식으로 한 번만 포함되고 미지정 시 헤더가 생략되는지 확인한다. `401` 또는 `403` 응답을 받으면 재시도나 경로 변경 없이 다음 요청으로 넘어가야 한다. 오류 로그에도 키와 인증 헤더가 남지 않아야 한다.
 - Chat Completions와 Responses에 같은 판정 내용을 담은 응답 예시를 사용한다. 요청마다 선택한 경로로만 이미지 한 장과 프롬프트가 전송되고, 두 방식에서 같은 판정 내용과 원래 요청 ID가 복원되어야 한다.
 - Responses에서는 `output`의 첫 항목이 `reasoning`이고 뒤에 `message`가 있는 예시도 확인한다.
 - HTTP 오류, 시간 초과, 빈 응답, 거부 또는 미완료 응답이 오면 같은 요청을 재시도하거나 다른 경로로 보내지 않는다. 해당 요청은 파일을 만들지 않고 다음 판정으로 넘어간다.

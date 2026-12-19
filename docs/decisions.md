@@ -59,6 +59,7 @@
 | D53 | `gate-vlm-client`는 [Chat Completions와 Responses](audit.md#로컬-vlm의-openai-호환-api)를 모두 지원한다. 호출 경로는 `POST /v1/chat/completions`와 `POST /v1/responses`다. | 판정 요청 한 건은 선택한 경로로 한 번만 보낸다. D22·D52에 따라 실패해도 다른 경로로 재전송하지 않는다. |
 | D54 | 로컬 VLM의 [호출 방식은 환경변수로 선택](d315aop.md#vlm-호출-방식-선택)한다. 환경변수를 지정하지 않으면 **Chat Completions**를 사용한다. | Responses는 명시적으로 선택할 때 사용한다. 호출 실패 시에는 D53을 따른다. |
 | D55 | [로컬 vLLM 서버의 접속 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id)는 모두 환경변수로 지정한다. | D53의 두 API에서 같은 접속 주소와 모델 ID를 사용한다. `gate-vlm-client`는 지정한 모델 ID를 요청의 `model` 필드에 넣는다. |
+| D56 | [로컬 VLM 인증](d315aop.md#vlm-api-인증)은 선택 사항이다. 환경변수 `VLM_API_KEY`에 키를 지정하면 Bearer 인증을 사용하고, 미지정 시 `Authorization` 헤더를 생략한다. | Chat Completions와 Responses에 동일하게 적용한다. 인증 실패도 D22·D53에 따라 재시도하지 않는다. |
 
 ## 설계 제안
 
@@ -84,7 +85,7 @@
 | ID | 질문 | 답에 따라 달라지는 부분 |
 | --- | --- | --- |
 | Q03 | 실제로 사용할 audit 프롬프트와 기대 결과 예시는 무엇인가? 한 장으로 판단하기 어려울 때는 어떤 응답을 받을까? | YAML 필드, 결과 값과 판단 불가 처리 |
-| Q04 | 로컬 VLM 호출 시 이미지 인코딩, 인증 방식과 응답 기한은 어떻게 정할까? | `gate-vlm-client`의 이미지 변환, 인증 처리와 호출 기한 |
+| Q04 | 로컬 VLM에 보낼 이미지의 인코딩 방식과 요청별 응답 기한은 어떻게 정할까? | `gate-vlm-client`의 이미지 변환과 호출 기한 |
 
 ## 기술 검증이 남은 항목
 
