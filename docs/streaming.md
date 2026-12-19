@@ -52,7 +52,9 @@ ssh -T -S none -o ExitOnForwardFailure=yes \
   -L 127.0.0.1:18554:127.0.0.1:8554 operator@d315aop stream-tunnel
 ```
 
-호스트 SSH 서버에서 [로컬 포트 포워딩](https://man.openbsd.org/ssh.1#L)을 허용한다. [PermitOpen](https://man.openbsd.org/sshd_config.5#PermitOpen)으로 제어 계정의 목적지를 위 장치 측 두 주소로 제한하고 시청 전용 계정에는 재생 주소만 허용하는 안이다. 터널을 열거나 RTSP 주소에 접속하는 것만으로는 송출이 시작되지 않는다.
+호스트 SSH 서버가 [로컬 포워딩](https://man.openbsd.org/sshd_config#AllowTcpForwarding)을 허용하면 외부 프로그램은 위 포트를 통해 접속할 수 있다. [PermitOpen](https://man.openbsd.org/sshd_config#PermitOpen)으로 제어 계정의 목적지를 장치 측 두 주소로 제한하고 시청 전용 계정에는 재생 주소만 허용하는 안이다.
+
+[D39](decisions.md#확정-사항)에 따라 앱은 각 TCP 연결이 SSH를 거쳤는지 검사하지 않는다. 장치 내부 프로그램도 루프백 주소로 직접 접속할 수 있으므로 접속 주소만으로 SSH 사용자나 터널을 식별하지 않는다. 터널을 열거나 RTSP 주소에 접속하는 것만으로는 송출이 시작되지 않는다.
 
 ### SSH 터널 종료 기준
 
@@ -64,10 +66,10 @@ ssh -T -S none -o ExitOnForwardFailure=yes \
 
 ### SSH 터널 종료 감지안
 
-OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 로컬 포트에 접속할 때마다 장치 쪽 TCP 연결을 만든다. 제어 프로그램과 플레이어를 모두 닫아도 SSH 터널은 남을 수 있다. 다음은 [D16](decisions.md)을 구현하기 위한 제안이다.
+OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로컬 포트에 접속할 때 장치 쪽 TCP 연결을 만든다. 제어 프로그램과 플레이어를 모두 닫아도 SSH 세션은 남을 수 있다. 따라서 아래 제안에서는 [송출 자동 종료](#ssh-터널-종료-기준)를 위해 전용 SSH 세션의 시작과 종료만 집계한다. 제어·재생 연결을 특정 세션과 짝짓지 않는다.
 
 1. 외부 프로그램은 스트리밍 전용 SSH 세션 하나와 그 포워딩을 함께 열고 닫는다. 제어·재생 포트 두 개를 포워딩해도 한 세션은 한 번만 센다. 시청 전용으로 재생 포트만 포워딩한 세션도 포함한다. 일반 관리용 SSH 접속과 [판정 결과를 받는 내부망 TCP 연결](d315aop.md#호스트와-컨테이너의-경계)은 제외한다.
-2. 전용 계정에 [`ForceCommand`](https://man.openbsd.org/sshd_config.5#ForceCommand)를 설정해 호스트의 등록 명령을 실행한다. 이 명령은 세션이 살아 있는 동안 `gate-supervisor`의 전용 Unix 소켓에 연결을 유지한다. [`-S none`](https://man.openbsd.org/ssh.1#S)으로 SSH 연결 공유를 끄고, 원격 명령을 생략하는 [`-N`](https://man.openbsd.org/ssh.1#N)은 사용하지 않는다.
+2. 전용 계정에 [`ForceCommand`](https://man.openbsd.org/sshd_config#ForceCommand)를 설정해 호스트의 등록 명령을 실행한다. 이 명령은 세션이 살아 있는 동안 `gate-supervisor`의 전용 Unix 소켓에 연결을 유지한다. [`-S none`](https://man.openbsd.org/ssh.1#S)으로 SSH 연결 공유를 끄고, 원격 명령을 생략하는 [`-N`](https://man.openbsd.org/ssh.1#N)으로 접속하면 이 방식의 등록 명령이 실행되지 않는다.
 3. 호스트의 [`ClientAliveInterval`과 `ClientAliveCountMax`](https://man.openbsd.org/sshd_config.5#ClientAliveInterval)로 SSH 응답을 확인한다. 실제 감지 시간은 확인 주기에 따라 달라질 수 있어 [실기기에서 30초 기준을 검증한다](d315aop.md#검증-계획).
 4. `gate-supervisor`는 등록된 터널 ID별로 종료를 처리한다. 마지막 터널의 종료가 확인되면 추가 대기 없이 시작·복구 중인 작업까지 중지한다. 새 터널이 열려도 이전 송출을 자동 재개하지 않는다.
 
@@ -75,7 +77,7 @@ OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 로컬 포트에 접속할
 
 ## 제어 메시지 예시
 
-터널이 등록되면 외부 프로그램이 `127.0.0.1:18555`에 TCP 연결을 연다. 아래는 인증과 채널 권한 확인을 마친 뒤의 예시다. 요청과 응답은 각각 줄바꿈(LF)으로 끝나는 UTF-8 JSON 객체 한 개다. 각 연결에서는 앞 요청의 응답을 받은 뒤 다음 명령을 보낸다.
+터널이 등록되면 외부 프로그램이 `127.0.0.1:18555`에 TCP 연결을 연다. 아래는 제어가 허용된 연결에서 보내는 예시다. 앱의 별도 인증과 채널별 권한 정책은 [Q08](decisions.md#구현-전에-확인할-질문)에 남겼다. 요청과 응답은 각각 줄바꿈(LF)으로 끝나는 UTF-8 JSON 객체 한 개다. 각 연결에서는 앞 요청의 응답을 받은 뒤 다음 명령을 보낸다.
 
 | 필드 | `start`에서 생략할 때 | 검증과 적용 |
 | --- | --- | --- |
