@@ -56,13 +56,22 @@ ssh -T -S none -o ExitOnForwardFailure=yes \
 
 호스트 SSH 서버에서 [로컬 포트 포워딩](https://man.openbsd.org/ssh.1#L)을 허용한다. [PermitOpen](https://man.openbsd.org/sshd_config.5#PermitOpen)으로 제어 계정의 목적지를 위 장치 측 두 주소로 제한하고 시청 전용 계정에는 재생 주소만 허용하는 안이다. 터널을 열거나 RTSP 주소에 접속하는 것만으로는 송출이 시작되지 않는다.
 
+### SSH 터널 종료 기준
+
+[D16과 D20](decisions.md)에 따라 스트리밍용 SSH 터널마다 연결 상태를 따로 판단한다.
+
+- 정상 종료 통지를 받으면 즉시 해당 터널을 집계에서 제외한다.
+- 종료 통지 없이 **SSH 응답이 30초 연속 없으면** 해당 터널을 집계에서 제외한다. 그 전에 SSH 응답이 오면 무응답 시간을 초기화한다. 명령이나 재생 요청이 없어도 SSH가 응답하면 터널은 유효하다.
+- 마지막 터널을 제외하는 즉시 전체 송출을 중지한다. 다른 터널이 남아 있으면 송출을 계속한다.
+
 ### SSH 터널 종료 감지안
 
 OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 로컬 포트에 접속할 때마다 장치 쪽 TCP 연결을 만든다. 제어 프로그램과 플레이어를 모두 닫아도 SSH 터널은 남을 수 있다. 다음은 [D16](decisions.md)을 구현하기 위한 제안이다.
 
 1. 외부 프로그램은 스트리밍 전용 SSH 세션 하나와 그 포워딩을 함께 열고 닫는다. 제어·재생 포트 두 개를 포워딩해도 한 세션은 한 번만 센다. 시청 전용으로 재생 포트만 포워딩한 세션도 포함한다. 일반 관리용 SSH 접속은 제외한다.
 2. 전용 계정에 [`ForceCommand`](https://man.openbsd.org/sshd_config.5#ForceCommand)를 설정해 호스트의 등록 명령을 실행한다. 이 명령은 세션이 살아 있는 동안 `gate-supervisor`의 전용 Unix 소켓에 연결을 유지한다. [`-S none`](https://man.openbsd.org/ssh.1#S)으로 SSH 연결 공유를 끄고, 원격 명령을 생략하는 [`-N`](https://man.openbsd.org/ssh.1#N)은 사용하지 않는다.
-3. `gate-supervisor`는 등록된 터널 ID별로 종료를 처리한다. 마지막 터널의 종료가 확인되면 시작·복구 중인 작업을 포함해 모든 송출을 중지한다. 새 터널이 열려도 이전 송출을 자동 재개하지 않는다. 응답 없는 SSH 연결은 호스트의 [`ClientAliveInterval`과 `ClientAliveCountMax`](https://man.openbsd.org/sshd_config.5#ClientAliveInterval)로 감지하는 안이며 기한은 [Q08](decisions.md)에서 정한다.
+3. 호스트의 [`ClientAliveInterval`과 `ClientAliveCountMax`](https://man.openbsd.org/sshd_config.5#ClientAliveInterval)로 SSH 응답을 확인한다. 실제 감지 시간은 확인 주기에 따라 달라질 수 있어 [실기기에서 30초 기준을 검증한다](d315aop.md#검증-계획).
+4. `gate-supervisor`는 등록된 터널 ID별로 종료를 처리한다. 마지막 터널의 종료가 확인되면 추가 대기 없이 시작·복구 중인 작업까지 중지한다. 새 터널이 열려도 이전 송출을 자동 재개하지 않는다.
 
 이 방식은 SSH 세션을 관찰한다. 클라이언트가 세션을 남겨 두고 로컬 포워딩만 해제하면 호스트에서 이를 확인할 수 없다. 포워딩 설정 실패나 마지막 포워딩 해제 시 외부 프로그램도 해당 세션을 종료해야 한다.
 
