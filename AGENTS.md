@@ -42,7 +42,9 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
   Match asynchronous results to the source, session, frame and request IDs.
   Reset cached face coordinates and comparison frames when input geometry changes.
 - [Bound queues](https://tokio.rs/tokio/tutorial/channels#backpressure-and-bounded-channels)
-  by frame count and bytes. Test slow inference and disk writes while streaming.
+  by frame count and bytes. [Test both paths on the same input](docs/d315aop.md#같은-입력의-송출과-판정-동시-시험).
+  Delay inference and storage and verify streaming continues. Stall the
+  encoder or publisher and verify sampling and audit continue.
   Release buffers and file descriptors on completion, timeout and cancellation.
 - Call the existing local VLM. Use sample requests and responses in host tests.
   Treat [text in images](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html)
