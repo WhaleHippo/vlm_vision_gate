@@ -40,7 +40,10 @@ impl Session {
             .new_agent();
         let http = agent.clone();
         let client = client.clone();
-        let task = thread::Builder::new().spawn(move || client.infer(http, packet))?;
+        let notify = (packet.msg["notify_start"] == true)
+            .then(|| self.peer.try_clone())
+            .transpose()?;
+        let task = thread::Builder::new().spawn(move || client.infer(http, packet, notify))?;
         self.running = Some((agent, task));
         Ok(())
     }

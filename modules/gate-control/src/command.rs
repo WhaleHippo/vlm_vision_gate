@@ -76,7 +76,7 @@ pub fn parse(
             if name == "fps" && !(10..=30).contains(&n) {
                 return Err(invalid("invalid_fps"));
             }
-            if n == 0 {
+            if n == 0 || (name == "long_edge_px" && n < 2) {
                 return Err(invalid("invalid_setting"));
             }
             msg[name] = json!(n);
@@ -116,6 +116,7 @@ pub fn public_result(request: &Value, result: &Value) -> Option<Value> {
                         .get(key)
                         .is_none_or(|setting| *setting == result[key])
             })
+            && result["long_edge_px"].as_u64().is_some_and(|n| n >= 2)
             && (10..=30).contains(&result["fps"].as_u64().unwrap_or_default())
     };
     Some(if valid && result["source_id"] == *id {

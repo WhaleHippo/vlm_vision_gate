@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gate_ipc::{Buffer, MAX_PACKET, Packet, response};
+use gate_ipc::{Buffer, MAX_PACKET, Packet, Socket, response};
 use image::{
     ExtendedColorType::Rgb8,
     ImageEncoder,
@@ -124,10 +124,10 @@ impl Client {
         })
     }
 
-    pub fn infer(&self, agent: Agent, packet: Packet) -> Value {
+    pub fn infer(&self, agent: Agent, packet: Packet, notify: Option<Socket>) -> Value {
         let start = Instant::now();
         let Packet { msg, buffers } = packet;
-        let result = self.call(agent, &msg, buffers);
+        let result = self.call(agent, &msg, buffers, notify);
         let mut reply = response(&msg, result.as_ref().err().copied());
         if let Ok(text) = result {
             reply["text"] = Value::String(text);
@@ -147,7 +147,13 @@ impl Client {
         reply
     }
 
-    fn call(&self, agent: Agent, msg: &Value, buffers: Vec<Buffer>) -> Result<String> {
+    fn call(
+        &self,
+        agent: Agent,
+        msg: &Value,
+        buffers: Vec<Buffer>,
+        notify: Option<Socket>,
+    ) -> Result<String> {
         // The IPC contract verifies the inference FD, RGB8 layout, bounds,
         // non-empty prompt and timeout_seconds supplied by gate-audit.
         let url = self.format.data_url(msg, &buffers[0])?;
@@ -197,6 +203,12 @@ impl Client {
         }
         let timeout =
             Duration::from_secs(msg["timeout_seconds"].as_u64().ok_or("invalid_timeout")?);
+        // Notify after encoding. If the caller already cancelled during
+        // preparation, do not start an orphaned HTTP request.
+        if let Some(peer) = notify {
+            peer.send_msg(&json!({"type":"infer_started","request_id":msg["request_id"]}))
+                .map_err(|_| "start_notify_failed")?;
+        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("invalid_timeout")?;

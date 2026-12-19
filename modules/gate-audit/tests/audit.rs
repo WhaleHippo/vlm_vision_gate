@@ -84,6 +84,13 @@ fn reply(msg: &Value, text: &str) -> Value {
     answer
 }
 
+fn started(socket: &Socket, msg: &Value) {
+    assert_eq!(msg["notify_start"], true);
+    socket
+        .send_msg(&json!({"type":"infer_started","request_id":msg["request_id"]}))
+        .unwrap();
+}
+
 impl Harness {
     fn start(settings: &[(&str, &str)]) -> Self {
         let path = root();
@@ -214,6 +221,7 @@ impl Harness {
         assert_eq!(p.msg["pts_ns"], id * 100);
         assert_eq!(p.msg["stride_bytes"], 48);
         assert_eq!(p.buffers[0].bytes(), &[100 + id as u8; 384]);
+        started(&s, &p.msg);
         (s, p.msg)
     }
 
@@ -281,6 +289,45 @@ fn memory_and_disk_keep_fifo_while_newest_is_rejected() {
         .unwrap();
     second.send_msg(&response(&p.msg, None)).unwrap();
     let _busy = h.infer(&d);
+    h.shutdown();
+}
+
+#[test]
+fn preparation_does_not_shorten_the_http_timeout() {
+    let mut h = Harness::start(&[("VLM_TIMEOUT_SECONDS", "1")]);
+    let ack = h.enqueue(1);
+    let socket = accept(&h.vlm, LIMIT).unwrap();
+    let query = socket.recv().unwrap().msg;
+    assert_eq!(query["request_id"], ack["request_id"]);
+    socket
+        .send_msg(&json!({"type":"infer_started","request_id":"stale"}))
+        .unwrap();
+    // Preparation and HTTP together exceed the old IPC watchdog's 1.5s.
+    // Only time after the matching start notice counts against the HTTP call.
+    thread::sleep(Duration::from_millis(1000));
+    started(&socket, &query);
+    thread::sleep(Duration::from_millis(750));
+    h.finish((socket, query), "door", 3);
+    h.shutdown();
+}
+
+#[test]
+fn full_size_valid_answer_keeps_reason_and_metadata_when_stored() {
+    let mut h = Harness::start(&[]);
+    let id = "\u{1}".repeat(64);
+    h.apply(json!({"op":"audit_delete","audit_id":"door","revision":3}));
+    h.apply(json!({"op":"audit_add","audit_id":id,"prompt":"test-only prompt"}));
+    let ack = h.enqueue(1);
+    let (socket, msg) = h.infer(&ack);
+    let answer = |reason: &str| reply(&msg, &json!({"verdict":"pass","reason":reason}).to_string());
+    let reason = "x".repeat(gate_ipc::MAX_PACKET - answer("").to_string().len());
+    let full = answer(&reason);
+    assert_eq!(full.to_string().len(), gate_ipc::MAX_PACKET);
+    socket.send_msg(&full).unwrap();
+    let (store, packet) = h.stored_for(&ack, &id, 1);
+    assert!(packet.msg.to_string().len() > gate_ipc::MAX_PACKET);
+    assert_eq!(packet.msg["reason"], reason);
+    store.send_msg(&response(&packet.msg, None)).unwrap();
     h.shutdown();
 }
 

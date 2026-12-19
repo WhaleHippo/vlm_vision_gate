@@ -26,7 +26,7 @@ cargo test --workspace --release --locked
 5. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`를 기동 시 환경변수로 전달한다. 감독자가 MediaMTX에 게시 전용 사용자를 추가한다. 사용자 이름에 `any`와 콜론을 사용하지 않는다. 인증값을 YAML이나 이미지에 넣지 않는다. 제어와 재생은 루프백만 허용하며 재생에는 인증이 필요 없다.
 6. `STATE`는 판정 기록 및 임시 큐와 별도로 관리할 쓰기 가능 디렉터리다. 호스트에서 UID 1000 소유, 권한 0700으로 준비한다. [현재 프롬프트 목록](audit.md#프롬프트-목록과-영구-저장)이 본문과 함께 저장되므로 접근을 제한한다. 원자적 파일 교체를 위해 디렉터리 전체를 마운트한다. 마운트를 생략하면 같은 컨테이너에서 수정할 수 있지만 컨테이너를 삭제할 때 목록도 사라진다.
 
-아래 예시에서 `CONFIG`, `INPUT`, `STATE`, `RECORDS`는 호스트의 절대 경로이고 `INPUT/clip.mp4`는 읽기 전용이다. `RECORDS`는 SSD/HDD 전용 저장 디렉터리다. `/run/vision-tunnel`은 등록 명령이 사용할 호스트 디렉터리다. 컨테이너는 UID와 GID 1000으로 실행한다. 기동 전에 이 계정에 설정·모델·입력의 읽기 권한과 기록·터널 디렉터리의 쓰기 권한을 부여한다. 장치가 별도 그룹에 속하면 Docker의 `--group-add`로 해당 GID를 추가한다.
+아래 예시에서 `CONFIG`, `INPUT`, `STATE`, `RECORDS`는 호스트의 절대 경로이고 `INPUT/clip.mp4`는 읽기 전용이다. `RECORDS`는 SSD/HDD 전용 저장 디렉터리다. `/run/vision-tunnel`은 등록 명령이 사용할 호스트 디렉터리다. 기본 실행 계정은 UID와 GID 1000이다. 기동 전에 이 계정에 설정·모델·입력의 읽기 권한과 기록·터널 디렉터리의 쓰기 권한을 부여한다. 장치가 별도 그룹에 속하면 Docker의 `--group-add`로 해당 GID를 추가한다.
 
 ```sh
 export GATE_PUBLISH_USER=gate
@@ -46,24 +46,41 @@ docker run --network host --stop-timeout 15 \
 
 큐 상한은 입력 크기와 메모리, 컨테이너의 가용 공간에 맞춘다. [대기 파일](storage.md#판정-대기용-임시-파일)은 마운트하지 않는다. 이미지의 기본 설정 `GATE_CONTAINER=1`을 유지한다. 이 설정에서 대기 파일 경로가 루트와 다른 마운트이면 판정을 시작하지 않는다. `GATE_TEST_STORAGE_DIR`는 호스트 통합 시험 전용이다.
 
+배포 이미지의 `gate-audit`만 실행 파일의 setgid 비트로 전용 GID 60001을 받아 `/var/spool/vision-gate`를 통과할 수 있다. 이 그룹을 `--group-add`로 공유하지 않는다. 일반 실행 계정이 대기 경로에 접근할 수 있으면 감독자가 기동을 거부한다. `nosuid`나 컨테이너 전체의 `no-new-privileges` 등으로 setgid 적용이 막히면 판정 노드가 대기 경로를 열지 못한다. `audit.yaml`과 설정 디렉터리는 UID 1000으로 읽을 수 있게 한다.
+
 ## 구현 기본값과 한도
 
 아래 값은 이 버전의 구현 선택이다. [확정 요구사항](decisions.md)과 [현장 조정이 필요한 전처리](preprocessing.md)를 구분해 적용한다.
 
 | 단계 | 동작 |
 | --- | --- |
-| 입력 | 구독 경로별 대기 한도는 3장·64 MiB다. 판정 표본 간격은 500ms다. |
+| 입력 | 소켓에서 수신 대기 중인 한 장을 포함해 구독 경로별 3장·64 MiB까지 대기한다. 판정 표본 간격은 500ms다. |
 | 선별 | 최대 160×90 RGB 축소본에서 노출 변화량을 보정한다. 한 채널 이상이 16 이상 변한 픽셀이 0.15% 미만이면 유사 장면으로 본다. 99.5% 이상이 검거나 하얗게 포화된 장면은 건너뛴다. |
 | 판정 | 위 실행 예시의 1,024건·8 GiB, 메모리 1 GiB가 기본 대기 한도다. 총한도를 낮추면 메모리 기본값도 그 안으로 제한된다. |
 | 얼굴 처리 | YuNet 입력은 640×640, 점수 기준은 0.8, NMS 기준은 0.3이다. 검출 기한은 송출 85ms, 사진 1초다. |
-| 송출 | 원본보다 확대하지 않고 H.264 4:2:0에 맞춰 양 변을 짝수로 조정한다. 최대 픽셀 수는 4096×2160이다. |
+| 송출 | 원본보다 확대하지 않고 H.264 4:2:0에 맞춰 양 변을 짝수로 조정한다. 실제 출력은 한 변 16,384px 이하, 총 픽셀 수 4096×2160 이하다. |
 | 저장과 결과 전송 | 저장 큐는 8건·128 MiB다. 결과 TCP는 최대 64개 연결, 연결별 4건·256 MiB, 전송 기한 5초다. 보관 설정을 매초 확인하고 시작·변경·복구 시와 5분 간격으로 정리한다. |
 
 배포 이미지의 `/licenses`에 Rust 의존성 목록과 고지문, [MediaMTX 및 런타임 고지문](../deploy/notices/runtime.txt)을 포함한다. MediaMTX가 사용하는 [filepath-securejoin v0.6.1 소스](https://github.com/cyphar/filepath-securejoin/tree/v0.6.1)는 해당 버전의 저장소에서 받을 수 있다.
 
 ## SSH와 제어
 
-[등록 명령](../deploy/stream-tunnel)을 호스트에 설치하고 전용 SSH 계정의 ForceCommand로 지정한다. 해당 계정에는 등록 소켓의 그룹 쓰기 권한과 [지정 포트로의 로컬 포워딩](streaming.md#제어-포트와-재생-포트)만 부여한다. 예를 들어 소켓 디렉터리의 그룹을 전용 그룹으로 지정하고 setgid를 설정하면 새 소켓이 그 그룹을 상속한다. 계정별 포워딩 제한은 SSH 서버가 담당한다. 등록 명령은 Python 3 표준 라이브러리를 쓴다. SSH 연결마다 5초 주기로 표준 입력에 신호를 보낸다. 마지막 신호로부터 30초가 지나거나 마지막 세션이 종료되면 전체 송출을 취소한다. 실제 장치에서 SSH 종료 시점과 네트워크 단절 감지를 별도 검증한다.
+[등록 명령](../deploy/stream-tunnel)을 호스트에 설치하고 전용 SSH 계정의 ForceCommand로 지정한다. 해당 계정에는 등록 소켓의 그룹 쓰기 권한과 [지정 포트로의 로컬 포워딩](streaming.md#제어-포트와-재생-포트)만 부여한다. 예를 들어 소켓 디렉터리의 그룹을 전용 그룹으로 지정하고 setgid를 설정하면 새 소켓이 그 그룹을 상속한다. 계정별 포워딩 제한은 SSH 서버가 담당한다. 등록 명령은 Python 3 표준 라이브러리를 쓴다. [SSH 무응답 30초](streaming.md#ssh-터널-종료-기준)를 감지하려면 호스트의 SSH 서버에 응답 확인 설정이 필요하다. 다음은 전용 계정이 `operator`이고 등록 명령을 `/usr/local/bin/stream-tunnel`에 설치한 경우의 `sshd_config` 예시다.
+
+```text
+Match User operator
+    ForceCommand /usr/local/bin/stream-tunnel
+    PermitTTY no
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:8555 127.0.0.1:8554
+    ClientAliveInterval 1
+    ClientAliveCountMax 29
+```
+
+[OpenSSH의 응답 확인](https://man.openbsd.org/sshd_config.5#ClientAliveCountMax)을 1초 간격으로 설정한다. 위 값은 [무응답 횟수가 설정값을 넘으면 종료하는 구현](https://github.com/openssh/openssh-portable/blob/master/serverloop.c)에서 30번째 확인 때 세션을 닫는다. 사용 중인 서버 버전과 실제 장치에서 정상 종료와 30초 연속 무응답을 각각 검증한다. [포워딩 예시](streaming.md#제어-포트와-재생-포트)처럼 클라이언트의 표준 입력을 닫아도 SSH가 응답하면 등록이 유지된다. 마지막 등록 소켓이 닫히면 감독자는 추가 대기 없이 전체 송출을 취소한다.
 
 호스트에서 직접 제어할 때는 `127.0.0.1:8555`에 TCP로 연결한다. [명령 예시](streaming.md#제어-메시지-예시)대로 한 줄씩 보내고 응답을 읽는다. 터널이 없으면 제어 연결을 하나 이상 열어 두어야 한다. 시작에 성공하면 `rtsp://127.0.0.1:8554/clip`을 TCP로 재생한다. [결과 수신](storage.md#연결과-전송-형식-제안)은 별도 포트에서 연결 이후 새로 저장된 건만 받는다.
 

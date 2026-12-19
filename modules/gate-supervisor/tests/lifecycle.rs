@@ -379,6 +379,10 @@ fn supervisor_lifecycle() {
     rig.connection("b", true);
     rig.start("front", 1);
     rig.start("side", 2);
+    rig.crash("yunet");
+    rig.recv("streamfront", "detector_reset");
+    rig.recv("streamside", "detector_reset");
+    assert_eq!(rig.accept(), "yunet");
     rig.command("b", 3, "front", "start");
     assert_eq!(rig.result(3, false)["error"], "already_started");
     rig.command("b", 4, "side", "stop");

@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -32,7 +32,17 @@ pub fn prepare(dir: &Path) -> io::Result<()> {
     if std::env::var_os("GATE_CONTAINER").is_some() {
         // The image already contains this directory. Check before creating
         // or deleting anything, including when a parent is a bind mount.
-        if mount_id(dir)? != mount_id(Path::new("/"))? {
+        if dir != Path::new("/var/spool/vision-gate/audit")
+            || mount_id(dir)? != mount_id(Path::new("/"))?
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let parent = dir.parent().unwrap().symlink_metadata()?;
+        if !parent.is_dir()
+            || parent.uid() != 0
+            || parent.gid() != 60001
+            || parent.permissions().mode() & 0o777 != 0o710
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
     } else {
@@ -40,7 +50,7 @@ pub fn prepare(dir: &Path) -> io::Result<()> {
     }
     let metadata = dir.symlink_metadata()?;
     if !metadata.is_dir()
-        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.permissions().mode() & 0o077 != 0
         || dir.canonicalize()?.parent().is_none()
     {
         return Err(io::ErrorKind::InvalidInput.into());

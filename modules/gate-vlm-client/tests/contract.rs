@@ -156,10 +156,17 @@ impl Node {
 }
 
 fn infer(peer: &Socket, id: &str, timeout: u64) -> Value {
+    infer_with_notice(peer, id, timeout, false)
+}
+
+fn infer_with_notice(peer: &Socket, id: &str, timeout: u64, notify: bool) -> Value {
     let mut msg = json!({
         "type":"infer", "request_id":id, "prompt":PROMPT, "timeout_seconds":timeout,
         "source_id":"front", "session_id":"session", "frame_id":10, "pts_ns":null
     });
+    if notify {
+        msg["notify_start"] = json!(true);
+    }
     msg.as_object_mut()
         .unwrap()
         .extend(image(2, 2, 8).as_object().unwrap().clone());
@@ -200,6 +207,31 @@ fn expect_answer(peer: &Socket, msg: &Value) {
     let mut expected = response(msg, None);
     expected["text"] = json!(ANSWER);
     assert_eq!(peer.recv().unwrap().msg, expected);
+}
+
+#[test]
+fn http_start_notice_precedes_only_the_requested_result() {
+    let node = Node::launch(|_| {}, true);
+    let peer = node.connect();
+    let msg = infer_with_notice(&peer, "first", 5, true);
+    let stream = node.request().0;
+    let packet = peer.recv().unwrap();
+    assert!(packet.buffers.is_empty());
+    assert_eq!(
+        packet.msg,
+        json!({"version":1,"type":"infer_started","request_id":"first"})
+    );
+    reply(stream, "200 OK", &answer(false, ANSWER).to_string()).unwrap();
+    expect_answer(&peer, &msg);
+    let next = infer(&peer, "second", 5);
+    reply(
+        node.request().0,
+        "200 OK",
+        &answer(false, ANSWER).to_string(),
+    )
+    .unwrap();
+    expect_answer(&peer, &next);
+    node.stop();
 }
 
 #[test]

@@ -77,7 +77,11 @@ impl Settings {
         let edge = number("long_edge_px", base.map(|s| s.edge))?;
         let bitrate = number("bitrate_bps", base.map(|s| s.bitrate))?;
         let fps = number("fps", base.map(|s| s.fps))?;
-        (edge > 0 && bitrate > 0 && (10..=30).contains(&fps)).then_some(Self { edge, bitrate, fps })
+        (edge >= 2 && bitrate > 0 && (10..=30).contains(&fps)).then_some(Self {
+            edge,
+            bitrate,
+            fps,
+        })
     }
 
     fn write(&self, msg: &mut Value) {

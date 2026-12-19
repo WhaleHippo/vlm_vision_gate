@@ -17,10 +17,53 @@ pub struct Frame {
     pub original: Buffer,
 }
 
+struct Connection {
+    socket: Socket,
+    in_flight: usize,
+}
+
+impl Connection {
+    fn connect(path: &str) -> io::Result<Self> {
+        let socket = Socket::connect(path)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            in_flight: 0,
+        })
+    }
+
+    // Linux charges the sending Unix socket until the peer dequeues the
+    // packet. The charge only measures packet overhead, so keep at most one
+    // packet in flight and account for its entire memfd until the queue drains.
+    fn refresh(&mut self) -> io::Result<()> {
+        if self.in_flight != 0 {
+            let mut queued: libc::c_int = 0;
+            // SAFETY: TIOCOUTQ writes one int and the socket stays open.
+            if unsafe { libc::ioctl(self.socket.as_raw_fd(), libc::TIOCOUTQ, &mut queued) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if queued == 0 {
+                self.in_flight = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, frame: &Frame) -> io::Result<()> {
+        self.refresh()?;
+        if self.in_flight != 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.socket.send(&frame.msg, &[&frame.original])?;
+        self.in_flight = frame.original.bytes().len();
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     path: Option<Arc<str>>,
-    socket: Option<Socket>,
+    connection: Option<Connection>,
     subscribed_ns: u64,
     next_sample: Option<u64>,
     pending: VecDeque<Arc<Frame>>,
@@ -49,31 +92,9 @@ pub struct Route {
 }
 
 impl Route {
-    fn connect(path: &str) -> io::Result<Socket> {
-        let socket = Socket::connect(path)?;
-        socket.set_nonblocking(true)?;
-        // Bound the number of SCM_RIGHTS messages held by Linux as well.
-        // The default send buffer can otherwise hide hundreds of stale frames.
-        let bytes = 2048_i32;
-        // SAFETY: socket and the integer option stay live through setsockopt.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&bytes as *const i32).cast(),
-                size_of_val(&bytes) as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(socket)
-    }
-
     pub fn subscribe(&self, path: &str) {
         let mut q = self.queue.lock().unwrap();
-        q.socket = None;
+        q.connection = None;
         q.reset();
         q.path = Some(Arc::from(path));
         q.subscribed_ns = monotonic_ns();
@@ -83,7 +104,7 @@ impl Route {
     pub fn unsubscribe(&self) {
         let mut q = self.queue.lock().unwrap();
         q.path = None;
-        q.socket = None;
+        q.connection = None;
         q.reset();
         self.wake.notify_one();
     }
@@ -96,7 +117,7 @@ impl Route {
         let mut q = self.queue.lock().unwrap();
         q.closed = true;
         q.path = None;
-        q.socket = None;
+        q.connection = None;
         q.reset();
         self.wake.notify_one();
     }
@@ -114,13 +135,23 @@ impl Route {
         if q.path.is_none() || q.subscribed_ns > arrival_ns || size > MAX_BYTES {
             return;
         }
-        while q.pending.len() >= MAX_FRAMES || q.bytes + size > MAX_BYTES {
+        let in_flight = q.connection.as_mut().map_or(0, |conn| {
+            // A slow receiver never blocks the decoder. Keep the charge on
+            // error and leave socket recovery to the route worker.
+            let _ = conn.refresh();
+            conn.in_flight
+        });
+        let limit = MAX_FRAMES - usize::from(in_flight != 0);
+        while q.pending.len() >= limit || q.bytes + in_flight + size > MAX_BYTES {
+            if q.pending.is_empty() {
+                return;
+            }
             q.pop();
         }
         q.next_sample = sample_time.map(|t| t.saturating_add(SAMPLE_NS));
         q.pending.push_back(Arc::clone(frame));
         q.bytes += size;
-        if q.socket.is_some() {
+        if q.connection.is_some() {
             self.wake.notify_one();
         }
     }
@@ -129,21 +160,21 @@ impl Route {
         let mut q = self.queue.lock().unwrap();
         let mut failed = false;
         while !q.closed {
-            if q.socket.is_none()
+            if q.connection.is_none()
                 && let Some(path) = q.path.clone()
             {
                 // Retry in this route's own worker. An unsubscribe, close, or
                 // even a new subscription to the same path invalidates this FD.
                 drop(q);
-                let result = Self::connect(&path);
+                let result = Connection::connect(&path);
                 q = self.queue.lock().unwrap();
                 if !q.path.as_ref().is_some_and(|p| Arc::ptr_eq(&path, p)) {
                     failed = false;
                     continue;
                 }
                 match result {
-                    Ok(socket) => {
-                        q.socket = Some(socket);
+                    Ok(connection) => {
+                        q.connection = Some(connection);
                         failed = false;
                     }
                     Err(e) => {
@@ -163,13 +194,17 @@ impl Route {
                     }
                 }
             }
-            let (Some(frame), Some(socket)) = (q.pending.front(), q.socket.as_ref()) else {
+            let Queue {
+                pending,
+                connection,
+                ..
+            } = &mut *q;
+            let (Some(frame), Some(conn)) = (pending.front(), connection.as_mut()) else {
                 q = self.wake.wait(q).unwrap();
                 continue;
             };
-            // Nonblocking send keeps the head counted until the kernel accepts it.
             // On backpressure release the lock, leaving the head evictable.
-            match socket.send(&frame.msg, &[&frame.original]) {
+            match conn.send(frame) {
                 Ok(()) => q.pop(),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     q = self
@@ -179,7 +214,7 @@ impl Route {
                         .0;
                 }
                 Err(e) => {
-                    q.socket = None;
+                    q.connection = None;
                     q.reset();
                     drop(q);
                     eprintln!(
@@ -190,5 +225,61 @@ impl Route {
                 }
             }
         }
+    }
+}
+
+// The camera backpressure test measures the process-wide FD count.
+#[cfg(test)]
+pub(crate) static FD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gate_ipc::{Role, image};
+    use serde_json::json;
+
+    #[test]
+    fn unread_fd_counts_against_byte_limit_even_across_session_changes() -> io::Result<()> {
+        let _guard = FD_TEST_LOCK.lock().unwrap();
+        let (tx, rx) = Socket::pair()?;
+        tx.set_nonblocking(true)?;
+        let mut connection = Connection {
+            socket: tx,
+            in_flight: 0,
+        };
+        // Two 36 MiB frames exceed the route's byte budget, even though
+        // their JSON packets would fit in a small kernel send buffer.
+        let mut msg = image(4096, 3072, 4096 * 3);
+        msg["type"] = json!("frame");
+        msg["source_id"] = json!("clip");
+        msg["session_id"] = json!("1");
+        msg["frame_id"] = json!(1);
+        msg["pts_ns"] = Value::Null;
+        let size = 36 << 20;
+        let original = Buffer::new(&msg, Role::Original, &vec![0; size])?;
+        let frame = Arc::new(Frame { msg, original });
+        connection.send(&frame)?;
+        assert_eq!(
+            connection.send(&frame).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let route = Route::default();
+        route.subscribe("test");
+        route.queue.lock().unwrap().connection = Some(connection);
+        route.new_session();
+        route.push(&frame, monotonic_ns(), Some(0));
+        {
+            let q = route.queue.lock().unwrap();
+            assert!(q.pending.is_empty());
+            assert_eq!(q.bytes, 0);
+            assert_eq!(q.next_sample, None);
+        }
+        drop(rx.recv()?);
+        route.push(&frame, monotonic_ns(), Some(1));
+        let q = route.queue.lock().unwrap();
+        assert_eq!(q.bytes, size);
+        assert_eq!(q.pending.len(), 1);
+        assert_eq!(q.next_sample, Some(1 + SAMPLE_NS));
+        Ok(())
     }
 }

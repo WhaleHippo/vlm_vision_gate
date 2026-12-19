@@ -94,6 +94,18 @@ impl AuditCommand {
     pub fn public_result(&self, msg: &Value) -> Option<Value> {
         let ok = msg["ok"].as_bool()?;
         let mut out = json!({"ok":ok});
+        let clear = matches!(self, Self::QueueClear {});
+        let cleanup_error = msg["error"] == "spool_cleanup_failed";
+        let expect_list = ok && !clear;
+        let expect_count = clear && (ok || cleanup_error);
+        if (ok && msg.get("error").is_some())
+            || (cleanup_error && !clear)
+            || msg.get("list_version").is_some() != expect_list
+            || msg.get("audits").is_some() != expect_list
+            || msg.get("cleared_frames").is_some() != expect_count
+        {
+            return None;
+        }
         if !ok {
             let code = msg["error"].as_str()?;
             if !(1..=64).contains(&code.len())
@@ -103,17 +115,20 @@ impl AuditCommand {
             }
             out["error"] = json!(code);
         }
-        if matches!(self, Self::QueueClear {}) {
-            if ok || msg.get("cleared_frames").is_some() {
-                out["cleared_frames"] = json!(msg["cleared_frames"].as_u64()?);
+        if expect_count {
+            out["cleared_frames"] = json!(msg["cleared_frames"].as_u64()?);
+        } else if expect_list {
+            // Serde also accepts positional arrays for structs. The wire
+            // format requires objects with explicit audit_id and revision.
+            let items = msg["audits"].as_array()?;
+            if items.len() > MAX_AUDITS || !items.iter().all(Value::is_object) {
+                return None;
             }
-        } else if ok {
             let audits: Vec<AuditInfo> = serde_json::from_value(msg["audits"].clone()).ok()?;
             let mut ids = HashSet::new();
-            if audits.len() > MAX_AUDITS
-                || audits
-                    .iter()
-                    .any(|a| !valid_id(&a.audit_id) || !ids.insert(&a.audit_id))
+            if audits
+                .iter()
+                .any(|a| !valid_id(&a.audit_id) || !ids.insert(&a.audit_id))
             {
                 return None;
             }
@@ -198,6 +213,30 @@ mod tests {
         a.send_msg(&json!({"type":"audit_changed","list_version":1}))
             .unwrap();
         assert!(b.recv().unwrap().buffers.is_empty());
+    }
+
+    #[test]
+    fn management_results_require_the_right_fields_and_object_shape() {
+        let list = AuditCommand::List {};
+        let clear = AuditCommand::QueueClear {};
+        for bad in [
+            json!({"ok":true,"list_version":1,"audits":[["door",1]]}),
+            json!({"ok":true,"list_version":1,"audits":[],"cleared_frames":1}),
+            json!({"ok":true,"list_version":1,"audits":[],"error":"invalid_result"}),
+            json!({"ok":false,"error":"spool_cleanup_failed","cleared_frames":1}),
+        ] {
+            assert!(list.public_result(&bad).is_none());
+        }
+        for bad in [
+            json!({"ok":false,"error":"spool_cleanup_failed"}),
+            json!({"ok":false,"error":"spool_cleanup_failed","cleared_frames":-1}),
+            json!({"ok":false,"error":"audit_timeout","cleared_frames":1}),
+            json!({"ok":true,"cleared_frames":0,"list_version":1}),
+        ] {
+            assert!(clear.public_result(&bad).is_none());
+        }
+        let timeout = json!({"ok":false,"error":"audit_timeout"});
+        assert_eq!(clear.public_result(&timeout), Some(timeout));
     }
 
     #[test]

@@ -27,6 +27,7 @@
 | `command` → `command_result` | `gate-control` → `gate-supervisor` | `connection_id`, `command_id`, [송출 요청 필드](streaming.md#제어-메시지-예시) 또는 [판정 관리](#판정-관리-순서)용 `audit` 객체를 보낸다. 같은 두 ID로 적용 결과를 돌려준다. 외부 TCP 응답에서는 내부 ID를 뺀다. |
 | `audit_command` → `audit_command_result` | `gate-supervisor` → `gate-audit` | `management_id`로 관리 요청과 결과를 대조한다. |
 | `audit_changed` | `gate-supervisor` → `gate-filter` | 목록 변경 시 `list_version`을 보내 비교 기준을 무효화한다. 응답은 없다. |
+| `detector_reset` | `gate-supervisor` → `gate-stream` | YuNet 종료 시 모든 송출 노드에 통지한다. 대기 중인 검출을 취소하고 캐시한 좌표와 늦은 응답을 버린다. 응답은 없다. |
 | `subscribe`, `unsubscribe` | `gate-supervisor` → `gate-ingest` | `source_id`와 `route`(`stream` 또는 `audit`)로 프레임 전달 경로를 연결·해제한다. 새 구독은 별도 데이터 연결을 사용한다. 한 경로를 닫아도 다른 경로와 입력 세션을 유지한다. |
 | `input_state` | `gate-ingest` → `gate-supervisor` | `source_id`, 현재 세션이 있으면 `session_id`, 입력 상태 `state`를 알린다. 입력 준비, 단절, 정상 종료를 구별하고 오류에는 사유를 넣는다. |
 | `configure` → `stream_state` | `gate-supervisor` → `gate-stream` | 시작·변경할 때 `source_id`, 설정 번호 `generation`과 병합된 전체 송출 설정을 보낸다. 같은 소스와 번호로 게시 성공·적용값 또는 실패를 알린다. 변경 실패 시 직전 적용값의 복구 여부를 불리언 `restored`로 알린다. |
@@ -42,9 +43,10 @@
 | `detect` → `detect_result` | `gate-stream` 또는 `gate-storage` → `gate-yunet` | 요청 이미지 1개, `purpose`(`stream` 또는 `storage`), `detection_id`, 단조 시계 기준 만료 시각 `deadline_ns` | 프레임 키·용도·검출 ID를 돌려준다. 성공 시 `faces`에 [좌표 목록](#프레임-한-장의-예시)을 담는다. 빈 배열도 성공이다. |
 | `enqueue` → `enqueue_result` | `gate-filter` → `gate-audit` | [선별한 프레임](preprocessing.md)의 [원본과 판정용 이미지](#같은-프레임의-용도-구분) 순서로 2개. 판정용 긴 변은 최대 960px | 프레임 키로 [등록 성공 또는 거부](#판정-큐-등록-확인)를 알린다. 성공 시 `gate-audit`가 부여한 `request_id`와 실제 등록에 사용한 `list_version`을 포함한다. |
 | `infer` → `infer_result` | `gate-audit` → `gate-vlm-client` | 판정용 이미지 1개, `request_id`, `prompt`, [호출 제한 시간](d315aop.md#vlm-응답-기한) `timeout_seconds` | `request_id`와 추출한 답변 문자열 `text` 또는 오류를 돌려준다. [두 필드 검증](audit.md#판정-응답-규격)은 `gate-audit`가 맡는다. |
+| `infer_started` | `gate-vlm-client` → `gate-audit` | FD 없음. `infer`의 `notify_start`가 `true`이면 HTTP 호출 직전에 같은 `request_id`를 한 번 보낸다. | 호출 전 준비 오류는 시작 통지 없이 `infer_result`로 보낸다. |
 | `store` → `store_result` | `gate-audit` → `gate-storage` | 입력 해상도 원본 1개와 [검증된 결과 필드](audit.md#결과-예시). 공통 프레임 키는 중복하지 않는다. | `request_id`와 프레임 키로 [파일 쌍 저장](storage.md#저장-단위) 성공 또는 실패를 비동기 통지한다. TCP 수신 완료를 기다리지 않는다. |
 
-예를 들어 `front/s7/42`가 등록되면 이후 판정과 저장은 `req-17`로 연결한다. 같은 프레임을 송출과 저장에서 각각 검출해도 두 `detection_id`와 용도는 구분한다. 판정 호출 실패, 사진 검출 실패, 파일 쓰기 실패에는 각각 [판정 오류](audit.md#판정-큐와-순차-처리), [블러 예외](storage.md#사진마다-얼굴-처리), [저장 오류](storage.md#저장-실패와-복구) 정책을 적용한다.
+예를 들어 `front/7350123456789/42`가 등록되면 이후 판정과 저장은 `req-17`로 연결한다. 같은 프레임을 송출과 저장에서 각각 검출해도 두 `detection_id`와 용도는 구분한다. 판정 호출 실패, 사진 검출 실패, 파일 쓰기 실패에는 각각 [판정 오류](audit.md#판정-큐와-순차-처리), [블러 예외](storage.md#사진마다-얼굴-처리), [저장 오류](storage.md#저장-실패와-복구) 정책을 적용한다.
 
 ## 입력 분기와 큐 포화
 
@@ -56,7 +58,7 @@
 | `gate-filter`로 보낼 선별 전 후보 | 해당 큐의 오래된 대기 후보부터 버린다. | 등록 확인 중인 후보와 마지막 등록본 |
 | `gate-audit`에 선별 후 등록할 판정 | [기존 FIFO](audit.md#판정-큐와-순차-처리)를 보존하고 새 건만 거절한다. | 진행 중인 판정, 대기 순서와 비교 기준 |
 
-전송 중인 항목까지 포함해 경로별 건수·바이트 수·FD 보유량을 제한한다. 수신자가 디코더의 출력 버퍼를 오래 점유할 수 있으면 프레임을 해당 경로의 전용 메모리에 복사해 전달한다. 디코더는 수신자의 버퍼 반납을 기다리지 않고 다음 프레임을 읽는다. 오래된 대기 항목을 비워도 여유가 없으면 해당 경로의 새 프레임만 건너뛴다.
+`gate-ingest`는 구독 경로마다 [3장·64 MiB](run.md#구현-기본값과-한도)까지 허용한다. Linux 소켓에서 수신 대기 중인 한 장은 `TIOCOUTQ`가 0이 될 때까지 원본 FD의 전체 크기와 함께 이 한도에 포함한다. 수신자가 디코더의 출력 버퍼를 오래 점유할 수 있으면 프레임을 해당 경로의 전용 메모리에 복사해 전달한다. 디코더는 수신자의 버퍼 반납을 기다리지 않고 다음 프레임을 읽는다. 오래된 대기 항목을 비워도 여유가 없으면 해당 경로의 새 프레임만 건너뛴다.
 
 ## 판정 관리 순서
 
@@ -87,7 +89,7 @@
   "version": 1,
   "type": "frame",
   "source_id": "front",
-  "session_id": "s7",
+  "session_id": "7350123456789",
   "frame_id": 42,
   "pts_ns": 1400000000,
   "pixel_format": "RGB8",
@@ -100,7 +102,7 @@
 
 - `(source_id, session_id, frame_id)`가 한 프레임을 식별한다. 입력을 다시 열거나 해상도·형식이 바뀌면 새 세션을 만든다. `frame_id`는 세션 안에서 증가한다.
 - `gate-filter`와 `gate-audit`는 배정된 `source_id`와 다른 입력을 거부한다. `gate-filter`는 입력 종류와 관계없이 `(source_id, session_id)` 단위로 [비교 기준](preprocessing.md#판정-큐-등록-전-선별)을 관리한다.
-- 이전 세션에서 늦게 도착한 후보는 폐기한다. 재연결 전에 [판정 큐](audit.md#판정-큐와-순차-처리)에 등록한 건은 원래 세션 ID로 처리한다. 새 세션의 첫 정상 이미지도 기존 건 뒤에 등록한다.
+- 이전 세션에서 늦게 도착한 후보는 폐기한다. 재연결 전에 [판정 큐](audit.md#판정-큐와-순차-처리)에 등록한 건은 원래 세션 ID로 처리한다. 프롬프트가 있으면 새 세션의 첫 정상 이미지도 기존 건 뒤에 등록한다.
 - `pts_ns`는 미디어 재생 시각을 나노초로 환산한 값이다. 제공되지 않으면 `null`로 둔다. 처리 기한은 별도의 단조 시계로 계산한다. `pts_ns`와 장치 내부 처리 시간만으로는 [촬영부터 외부 화면 표시까지의 지연](streaming.md#영상-지연-목표)을 확인할 수 없다.
 - 이 예시는 패딩이 없는 RGB8 이미지다. 한 행은 1,600 × 3 = 4,800바이트이고 전체는 4,800 × 1,200 = 5,760,000바이트다. 여러 평면을 쓰는 형식을 채택할 때는 평면별 오프셋과 행 간격을 명시한다.
 - 검출 좌표는 `[x, y, width, height]` 형식의 요청 이미지 픽셀 단위다. 축소·패딩을 적용한 검출기는 역변환해서 보낸다. 정상 응답의 빈 배열은 얼굴 미검출이다. 시간 초과나 손상된 응답은 검출 실패로 구분한다.
@@ -138,7 +140,7 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 1. 송신자는 프레임을 완성한 뒤 쓰기 가능한 공유 매핑을 해제하고 변경·크기 조정을 막는 seal을 설정한다. 수신자는 원본을 읽기 전용으로 매핑한다. `gate-stream`과 `gate-storage`는 각각 별도 출력 버퍼에서 블러를 처리한다.
 2. 수신자는 메시지 버전, 잘림 여부, FD 수, 프레임 크기와 실제 버퍼 범위를 확인한다. 잘못된 메시지를 거부할 때도 받은 FD를 닫는다.
 3. `gate-filter`는 최근 등록한 프레임의 작은 비교용 사본을 유지한다. 품질 미달이나 유사도 때문에 제외한 원본은 즉시 해제한다. 통과한 원본은 중계나 디코더 버퍼를 붙잡지 않도록 필요시 별도 메모리에 복사한다.
-4. `gate-audit`는 [판정 큐](audit.md#판정-큐와-순차-처리)의 첫 요청만 VLM에 보내고 응답은 현재 처리 중인 요청 ID와 대조한다. `gate-vlm-client`는 API 호출을 시작할 때 단조 시계로 응답 기한을 계산한다. 오류·시간 초과 시 해당 호출만 로그에 남기고 다음 프롬프트로 진행한다. 늦은 응답은 폐기한다.
+4. `gate-audit`는 [판정 큐](audit.md#판정-큐와-순차-처리)의 첫 요청만 VLM에 보내고 응답은 현재 처리 중인 요청 ID와 대조한다. `gate-audit`는 `notify_start: true`를 지정하고 준비 단계에서 최대 10초간 시작 통지나 오류를 기다린다. `gate-vlm-client`는 이미지 인코딩 후 HTTP 호출을 시작할 때 단조 시계로 응답 기한을 계산한다. `gate-audit`는 시작 통지를 받은 뒤부터 해당 기한에 IPC 전달 여유 500ms를 더해 장애를 감시한다. HTTP 응답 기한 자체는 연장하지 않는다. 오류·시간 초과 시 해당 호출만 로그에 남기고 다음 프롬프트로 진행한다. 늦은 응답은 폐기한다.
 5. 송출 큐, 선별 전 후보 큐, 선별 후 판정 큐에는 [각 큐의 포화 정책](#입력-분기와-큐-포화)을 적용한다. 항목을 취소하거나 버릴 때는 해당 경로가 가진 FD와 매핑만 해제한다.
 6. 유효한 판정은 원본과 함께 저장 큐로 넘긴다. `gate-audit`는 같은 프레임의 모든 프롬프트 처리가 끝나면 공유한 원본·판정용 FD를 닫는다. `gate-storage`는 처리가 끝나면 자신의 FD와 매핑을 해제한다. 저장 큐가 가득 차거나 연결할 수 없으면 `gate-audit`는 [저장 실패](storage.md#저장-실패와-복구)를 기록한 뒤 바로 다음 판정을 진행한다.
 7. [결과 전송 작업](storage.md#저장과-전송-분리-제안)은 저장한 JSON과 WebP 바이트만 참조한다. TCP 수신이 늦어져도 원본 FD와 매핑의 수명을 연장하지 않는다.
@@ -148,9 +150,9 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 
 ## 구현된 v1 연결과 필드
 
-[gate-ipc](../ipc/src/lib.rs)는 Linux에서 패킷 하나를 최대 65536바이트로 제한한다. 관리 연결은 `Socket::pair()`로 만들고 자식 측을 `Command::stdin(child.into_stdio())`로 넘긴다. 자식은 `Socket::management()?`로 열고 첫 `configure`를 읽는다. 관리 연결 단절은 종료로 처리한다. 데이터 수신자는 전용 경로에 `Listener::bind`한 뒤 준비를 알린다. 송신자는 `Socket::connect`를 사용한다. 프레임 경로는 구독마다 지속 연결, 나머지 작업은 요청별 새 연결도 허용한다. 수신자는 EOF 후 다음 연결도 수락한다. I/O 대기에는 시간 제한 또는 종료 시 `shutdown()`을 사용한다.
+[gate-ipc](../ipc/src/lib.rs)는 JSON 패킷을 최대 65,536바이트로 제한한다. 원본 레이아웃과 판정 식별자를 추가하는 `store`만 최대 66,560바이트까지 허용한다. 관리 연결은 `Socket::pair()`로 만들고 자식 측을 `Command::stdin(child.into_stdio())`로 넘긴다. 자식은 `Socket::management()?`로 열고 첫 `configure`를 읽는다. 관리 연결 단절은 종료로 처리한다. 데이터 수신자는 전용 경로에 `Listener::bind`한 뒤 준비를 알린다. 송신자는 `Socket::connect`를 사용한다. 프레임 경로는 구독마다 지속 연결, 나머지 작업은 요청별 새 연결도 허용한다. 수신자는 EOF 후 다음 연결도 수락한다. I/O 대기에는 시간 제한 또는 종료 시 `shutdown()`을 사용한다.
 
-관리 패킷의 추가 필드는 모두 최상위에 있다. 소켓 경로는 감독자가 전용 디렉터리 아래에 배정한다. 파일 경로나 세션 식별자에는 안전한 ASCII 영숫자와 `_-`를 사용하고 ID는 64바이트 이내로 둔다.
+관리 패킷의 추가 필드는 모두 최상위에 있다. 소켓 경로는 감독자가 전용 디렉터리 아래에 배정한다. 경로에 쓰는 소스·요청 ID에는 ASCII 영숫자와 `_-`를 사용하고 세션 ID는 10진수 문자열로 제한한다. 각 ID는 64바이트 이내다.
 
 | 대상 | configure 필드 |
 | --- | --- |
@@ -168,4 +170,4 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 - `image(width,height,stride)`는 RGB8의 다섯 필드를 만든다. `Buffer::new(&msg, role, &pixels)`에 완성한 요청 JSON과 행 패딩 포함 바이트를 넣는다. `Role::Original`은 frame, detect, store 및 enqueue의 첫 FD, `Role::Inference`는 infer와 enqueue의 둘째 FD다. 크기가 같아도 둘을 따로 만든다. 프레임 키·역할·레이아웃을 memfd 이름으로 대조하므로 /proc이 필요하다. `bytes()`는 읽기 전용이다. 식별 가능한 작업 요청의 FD 오류에는 수신 함수가 invalid_buffer를 회신한 뒤 오류를 반환한다.
 - `store`에는 [판정 예시](audit.md#결과-예시)의 모든 필드와 원본 레이아웃, pts_ns를 넣는다. `infer_result.text`는 추출한 원문 그대로의 문자열이다. 작업별 예시는 [패킷 시험](../ipc/src/socket.rs)을 참조한다.
 
-기동 환경의 기본 경로는 `GATE_CONFIG_DIR=/etc/vision-gate`(sources.yaml, audit.yaml, storage.yaml, mediamtx.yml, yunet.onnx), `GATE_RUN_DIR=/run/vision-gate`, `GATE_TUNNEL_SOCKET=/run/vision-tunnel/register.sock`, `AUDIT_SPOOL_DIR=/var/spool/vision-gate/audit`, `AUDIT_STORAGE_DIR=/var/lib/vision-gate/audit`, `AUDIT_STATE_DIR=/var/lib/vision-gate/config`(audits.yaml)이다. `GATE_CONTROL_ADDR=127.0.0.1:8555`, `GATE_RTSP_ADDR=127.0.0.1:8554`는 루프백만 사용한다. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`는 게시용 Basic 인증에 사용한다. `GATE_RESULT_ADDR`는 내부망 주소와 포트로 명시하고 미지정 시 수신 포트를 닫는다. 호스트 시험에서만 마운트를 대신할 전용 디렉터리를 `GATE_TEST_STORAGE_DIR`로 지정할 수 있다.
+기동 환경의 기본 경로는 `GATE_CONFIG_DIR=/etc/vision-gate`(sources.yaml, audit.yaml, storage.yaml, mediamtx.yml, yunet.onnx), `GATE_RUN_DIR=/run/vision-gate`, `GATE_TUNNEL_SOCKET=/run/vision-tunnel/register.sock`, `AUDIT_SPOOL_DIR=/var/spool/vision-gate/audit`(배포 이미지에서 고정), `AUDIT_STORAGE_DIR=/var/lib/vision-gate/audit`, `AUDIT_STATE_DIR=/var/lib/vision-gate/config`(audits.yaml)이다. `GATE_CONTROL_ADDR=127.0.0.1:8555`, `GATE_RTSP_ADDR=127.0.0.1:8554`는 루프백만 사용한다. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`는 게시용 Basic 인증에 사용한다. `GATE_RESULT_ADDR`는 내부망 주소와 포트로 명시하고 미지정 시 수신 포트를 닫는다. 호스트 시험에서만 마운트를 대신할 전용 디렉터리를 `GATE_TEST_STORAGE_DIR`로 지정할 수 있다.

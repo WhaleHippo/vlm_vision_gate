@@ -9,7 +9,7 @@ pub use audit::{
 };
 pub use buffer::{Buffer, Role, image};
 pub use contract::{matches_response, response};
-pub use socket::{Listener, MAX_PACKET, Packet, Socket};
+pub use socket::{Listener, MAX_PACKET, MAX_STORE_PACKET, Packet, Socket};
 
 use std::io;
 

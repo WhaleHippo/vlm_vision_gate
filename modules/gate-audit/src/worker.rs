@@ -12,8 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-// gate-vlm-client enforces the API deadline from the HTTP call. The
-// independent watchdog includes IPC transit and image encoding time.
+// The VLM client enforces the HTTP deadline. A separate watchdog bounds a
+// stalled peer before HTTP starts, without charging encoding to that deadline.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
 const IPC_GRACE: Duration = Duration::from_millis(500);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(30);
@@ -134,26 +135,40 @@ fn infer(
     let mut query = request(m, "infer", "inference");
     query["prompt"] = json!(prompt);
     query["timeout_seconds"] = json!(config.timeout.as_secs());
+    query["notify_start"] = json!(true);
     let socket = Socket::connect(&config.routes.vlm_socket).map_err(|_| "infer_unavailable")?;
     socket
         .set_write_timeout(Some(POLL))
         .and_then(|()| socket.send(&query, &[image]))
         .map_err(|_| "infer_send_failed")?;
-    let start = Instant::now();
-    let watchdog = config.timeout + IPC_GRACE;
+    let sent = Instant::now();
+    let mut started = None;
     loop {
         if stop.get().is_some_and(|s| s.elapsed() >= SHUTDOWN_GRACE) {
             return Err("infer_cancelled");
         }
         storage.poll();
+        let (start, watchdog) = match started {
+            Some(at) => (at, config.timeout + IPC_GRACE),
+            None => (sent, PREPARE_TIMEOUT),
+        };
         let remaining = watchdog.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return Err("infer_timeout");
+            return Err(if started.is_some() {
+                "infer_timeout"
+            } else {
+                "infer_prepare_timeout"
+            });
         }
         socket
             .set_read_timeout(Some(remaining.min(POLL)))
             .map_err(|_| "infer_socket_failed")?;
         match socket.recv() {
+            Ok(p) if p.msg["type"] == "infer_started" => {
+                if p.msg["request_id"] == query["request_id"] && started.is_none() {
+                    started = Some(Instant::now());
+                }
+            }
             Ok(p) if matches_response(&query, &p.msg) => {
                 if start.elapsed() >= watchdog {
                     return Err("infer_timeout");

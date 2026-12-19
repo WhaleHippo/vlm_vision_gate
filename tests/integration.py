@@ -13,6 +13,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -301,15 +302,20 @@ def exercise(process, work, ports, server, stage):
         wait(lambda: len(children(process, "gate-stream")) == 1)
         assert command(b, "update", fps=12)["ok"]
         assert command(b, "start", "second", long_edge_px=320)["ok"]
-        tunnel = stack.enter_context(socket.socket(socket.AF_UNIX))
-        tunnel.connect(str(work / "tunnel"))
-        tunnel.sendall(b"1")
+        # Emulate sshd with closed stdin (-n) and a live session output pipe.
+        tunnel = stack.enter_context(subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import runpy, sys; runpy.run_path(sys.argv[1])['main'](sys.argv[2])",
+             ROOT / "deploy/stream-tunnel", work / "tunnel"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE))
         time.sleep(0.15)
+        assert tunnel.poll() is None
         b.close()
         time.sleep(0.25)
         assert len(children(process, "gate-stream")) == 2
         c = stack.enter_context(connect(control))
-        tunnel.close()
+        tunnel.stdout.close()
+        assert tunnel.wait(timeout=2) == 0
         wait(lambda: not children(process, "gate-stream"))
         assert command(c, "start", long_edge_px=320)["ok"]
         remaining = stack.enter_context(contextlib.closing(Player(rtsp)))

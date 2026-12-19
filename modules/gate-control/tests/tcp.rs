@@ -167,6 +167,7 @@ fn errors_disconnects_and_late_results() {
         r#"{"op":"start","source_id":"front","fps":10,"fps":30}"#,
         r#"{"op":"start","source_id":"front","endpoint":"rtsp://host/"}"#,
         r#"{"op":"update","source_id":"front","bitrate_bps":0}"#,
+        r#"{"op":"update","source_id":"front","long_edge_px":1}"#,
         r#"{"op":"update","source_id":"front","codec":"h265"}"#,
         r#"{"op":"stop","source_id":"front","fps":20}"#,
     ] {

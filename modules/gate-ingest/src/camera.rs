@@ -144,6 +144,7 @@ mod tests {
             thread,
             time::{Duration, Instant},
         };
+        let _guard = crate::route::FD_TEST_LOCK.lock().unwrap();
         let (control, state) = Socket::pair().unwrap();
         let routes = Arc::new(Routes::default());
         let mut input = Input {
@@ -199,7 +200,8 @@ mod tests {
             while received.last() != Some(&100) {
                 received.push(audit.recv().unwrap().msg["frame_id"].as_u64().unwrap());
             }
-            assert!(received.len() < 15);
+            assert!(received.len() <= 3, "{received:?}");
+            assert!(received.ends_with(&[99, 100]), "{received:?}");
             let (tall, pixels) = unpack((2, 4), *b"RGB3", 6, &[27; 24]).unwrap();
             input.deliver(tall, &pixels, None).unwrap();
             let new = state.recv().unwrap().msg["session_id"].clone();

@@ -2,7 +2,7 @@ use crate::{
     delivery::{Delivery, Pair},
     photo::{ImageInfo, Photo},
 };
-use gate_ipc::{MAX_PACKET, monotonic_ns};
+use gate_ipc::{MAX_STORE_PACKET, monotonic_ns};
 use rustix::{
     fs::{self, AtFlags, Dir, Mode, OFlags, RenameFlags, ResolveFlags},
     io::Errno,
@@ -310,7 +310,8 @@ fn expired(
 fn read_record(dir: &File) -> Option<Record> {
     let file = open(dir, RESULT, OFlags::RDONLY | OFlags::NONBLOCK).ok()?;
     let info = file.metadata().ok()?;
-    let limit = (MAX_PACKET + 1024) as u64;
+    // Include saved_at and image metadata appended to a full store request.
+    let limit = (MAX_STORE_PACKET + 1024) as u64;
     if !info.is_file() || info.len() > limit {
         return None;
     }

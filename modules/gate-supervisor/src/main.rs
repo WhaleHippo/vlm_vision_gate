@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tunnel::Tunnels;
 
@@ -130,6 +130,11 @@ impl<'a> Supervisor<'a> {
                     "publisher_failed",
                 );
             }
+            Event::Exited(Yunet, _) => {
+                for id in self.channels.keys() {
+                    pool.send(&Stream(id.clone()), &json!({"type":"detector_reset"}));
+                }
+            }
             Event::Exited(Media, _) => {
                 for channel in self.channels.values_mut() {
                     channel.interrupt(pool, &self.clients, "media_unavailable");
@@ -210,7 +215,7 @@ impl<'a> Supervisor<'a> {
 
     fn run(&mut self, stop: &AtomicBool) {
         while !stop.load(Ordering::Relaxed) {
-            if self.tunnels.lost_last(Instant::now()) {
+            if self.tunnels.lost_last() {
                 self.cancel_all("tunnel_closed");
             }
             for event in self.pool.poll() {

@@ -68,7 +68,7 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
         return Err(invalid("unsupported version"));
     }
     let ids: &[&str] = match ty {
-        "configure" | "ready" | "shutdown" | "stopped" => &[],
+        "configure" | "ready" | "shutdown" | "stopped" | "detector_reset" => &[],
         "control_open" | "control_close" => &["connection_id"],
         "command" | "command_result" => COMMAND,
         "audit_command" | "audit_command_result" => &["management_id"],
@@ -94,7 +94,7 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
             DETECT
         }
         "store" | "store_result" | "infer" => STORE,
-        "infer_result" => &["request_id"],
+        "infer_started" | "infer_result" => &["request_id"],
         _ => return Err(invalid("unsupported packet type or route")),
     };
     for &k in ids {
@@ -151,7 +151,9 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
     }
     if ty == "detect" && !msg["deadline_ns"].is_u64()
         || ty == "infer"
-            && (!text(msg, "prompt") || msg["timeout_seconds"].as_u64().unwrap_or(0) == 0)
+            && (!text(msg, "prompt")
+                || msg["timeout_seconds"].as_u64().unwrap_or(0) == 0
+                || msg.get("notify_start").is_some_and(|v| !v.is_boolean()))
     {
         return Err(invalid("invalid task parameters"));
     }

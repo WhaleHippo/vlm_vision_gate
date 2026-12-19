@@ -17,6 +17,17 @@ use std::{
 };
 
 pub const MAX_PACKET: usize = 64 * 1024;
+/// A complete infer_result may already occupy MAX_PACKET bytes. The store
+/// request also carries the frame layout, bounded IDs and revision, including
+/// up to 384 bytes for a fully escaped 64-byte audit ID.
+pub const MAX_STORE_PACKET: usize = MAX_PACKET + 1024;
+
+fn check_size(msg: &Value, len: usize) -> io::Result<()> {
+    if len > MAX_STORE_PACKET || (len > MAX_PACKET && msg["type"] != "store") {
+        return Err(invalid("packet too long"));
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct Packet {
@@ -141,9 +152,7 @@ impl Socket {
             fds.push(b.file.as_fd());
         }
         let json = serde_json::to_vec(&msg)?;
-        if json.len() > MAX_PACKET {
-            return Err(invalid("packet too long"));
-        }
+        check_size(&msg, json.len())?;
         self.send_raw(&json, &fds)
     }
 
@@ -168,7 +177,7 @@ impl Socket {
     }
 
     pub fn recv(&self) -> io::Result<Packet> {
-        let mut bytes = vec![0; MAX_PACKET];
+        let mut bytes = vec![0; MAX_STORE_PACKET];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         // Linux may interrupt a timed receive when a suspended worker
@@ -199,6 +208,7 @@ impl Socket {
         }
         let msg: Value =
             serde_json::from_slice(&bytes[..result.bytes]).map_err(|_| invalid("invalid JSON"))?;
+        check_size(&msg, result.bytes)?;
         let roles = validate(&msg)?;
         let buffers = (|| {
             if roles.len() != fds.len() {
@@ -269,6 +279,36 @@ mod tests {
         assert_eq!(p.buffers[0].bytes(), original.bytes());
         assert_eq!(p.buffers[1].bytes(), small.bytes());
         assert_eq!(a.recv().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        Ok(())
+    }
+
+    #[test]
+    fn only_store_may_use_the_extra_metadata_space() -> io::Result<()> {
+        let (a, b) = Socket::pair()?;
+        let mut msg = frame();
+        let original = Buffer::new(&msg, Original, &[7; 16])?;
+        msg["type"] = json!("store");
+        msg["request_id"] = json!("r");
+        msg["reason"] = json!("");
+        let len = MAX_STORE_PACKET - serde_json::to_vec(&msg)?.len();
+        msg["reason"] = json!("x".repeat(len));
+        a.send(&msg, &[&original])?;
+        assert_eq!(b.recv()?.msg, msg);
+        msg["reason"] = json!("x".repeat(len + 1));
+        assert!(a.send(&msg, &[&original]).is_err());
+        a.send_raw(&serde_json::to_vec(&msg)?, &[original.file.as_fd()])?;
+        assert!(b.recv().is_err());
+
+        let mut reply =
+            json!({"version":1,"type":"infer_result","ok":true,"request_id":"r","text":""});
+        let len = MAX_PACKET - serde_json::to_vec(&reply)?.len();
+        reply["text"] = json!("x".repeat(len));
+        a.send_msg(&reply)?;
+        assert_eq!(b.recv()?.msg, reply);
+        reply["text"] = json!("x".repeat(len + 1));
+        assert!(a.send_msg(&reply).is_err());
+        a.send_raw(&serde_json::to_vec(&reply)?, &[])?;
+        assert!(b.recv().is_err());
         Ok(())
     }
 

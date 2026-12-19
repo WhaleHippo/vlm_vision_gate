@@ -273,6 +273,30 @@ fn portrait_faces_fallback_and_new_pairs_only() {
 }
 
 #[test]
+fn full_store_packet_is_saved_delivered_and_expired() {
+    let mut store = Store::new();
+    let mut tcp = store.receiver();
+    let mut msg = request(1);
+    msg["version"] = json!(1);
+    msg["reason"] = json!("");
+    msg["reason"] = json!("x".repeat(gate_ipc::MAX_STORE_PACKET - msg.to_string().len()));
+    reply(store.send(&msg, &portrait()), &msg, None);
+    store.received(&mut tcp, 1);
+    let mut record = store.saved(1);
+    assert_eq!(record["reason"], msg["reason"]);
+    assert!(record.to_string().len() > gate_ipc::MAX_STORE_PACKET);
+    record["saved_at"] = json!("2001-01-01T00:00:00Z");
+    fs::write(store.dir(1).join("result.json"), record.to_string()).unwrap();
+    fs::write(store.base.join("storage.yaml"), "retention_days: 1").unwrap();
+    let start = Instant::now();
+    while store.dir(1).exists() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(20));
+    }
+    store.shutdown();
+}
+
+#[test]
 fn failed_writes_and_collisions_never_publish() {
     // A per-file cap fails the JSON write after the small WebP succeeded.
     let mut command = Command::new("sh");

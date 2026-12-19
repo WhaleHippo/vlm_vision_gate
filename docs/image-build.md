@@ -93,15 +93,18 @@ done
 `gate-supervisor`는 자신과 같은 디렉터리에서 다른 노드를 찾고 `PATH`에서 `mediamtx`를 찾는다. 실행 계정이 소켓과 임시 파일을 쓸 수 있도록 빈 디렉터리도 준비한다. 다른 PC에서 패키징한다면 `$ctx`에 있는 `bin/`과 `licenses/`를 새 전용 디렉터리에 복사하고 그 경로를 `ctx`로 지정한다.
 
 ```bash
-install -d -m 0700 "$ctx/run/vision-gate" "$ctx/spool/audit" "$ctx/state/config"
+install -d -m 0700 "$ctx/run/vision-gate" "$ctx/queue/audit" "$ctx/state/config"
+install -d -m 0710 "$ctx/spool/vision-gate"
 install -d -m 0755 "$ctx/run/vision-tunnel"
 image=vision-gate:arm64-local
 docker buildx build --platform linux/arm64 --load -t "$image" -f - "$ctx" <<'DOCKERFILE'
 FROM scratch
 COPY bin/ /bin/
+COPY --chown=0:60001 --chmod=2755 bin/gate-audit /bin/gate-audit
 COPY licenses/ /licenses/
 COPY --chown=1000:1000 run/ /run/
-COPY --chown=1000:1000 spool/ /var/spool/vision-gate/
+COPY --chown=0:60001 spool/ /var/spool/
+COPY --chown=1000:60001 queue/ /var/spool/vision-gate/
 COPY --chown=1000:1000 state/ /var/lib/vision-gate/
 USER 1000:1000
 ENV PATH=/bin GATE_CONTAINER=1
@@ -111,7 +114,7 @@ DOCKERFILE
 
 `-f -`로 빌드 명령을 표준 입력에서 읽으므로 저장소에 Dockerfile을 추가할 필요가 없다. `$ctx`만 Docker에 전달한다. 소스, 키 파일, 설정 YAML과 모델은 이 디렉터리에 넣지 않는다.
 
-실행 계정을 변경하려면 `USER`와 세 `COPY --chown`의 UID·GID를 함께 바꾼다. 호스트의 결과 저장·프롬프트 목록·터널 소켓 디렉터리에도 해당 계정의 쓰기 권한이 필요하다. `GATE_CONTAINER=1`은 마운트 검사를 위해 유지한다.
+임시 큐의 상위 디렉터리는 `0:60001`과 0710을 유지한다. `gate-audit`의 setgid 비트와 [전용 그룹 설정](run.md#설정과-마운트)을 보존한다. 기본 실행 계정을 변경하려면 `USER`와 `COPY --chown`의 1000에 해당하는 UID·GID를 함께 바꾼다. 호스트의 결과 저장·프롬프트 목록·터널 소켓 디렉터리에도 해당 계정의 쓰기 권한이 필요하다. `GATE_CONTAINER=1`은 마운트 검사를 위해 유지한다.
 
 ## 이미지 확인과 전달
 

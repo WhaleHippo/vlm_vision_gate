@@ -423,6 +423,82 @@ fn each_source_rate_preserves_frame_count_and_limits_detections() {
 }
 
 #[test]
+fn jittered_ten_fps_detects_every_frame_through_bitrate_adjustment() {
+    let app = Fixture::new();
+    let mut stream = Vec::new();
+    let mut connection = None;
+    let mut first = None;
+    for i in 0..20 {
+        let ms = i * 100 - i % 2;
+        app.frame(1, i, ms * 1_000_000, (64, 48));
+        let reader = connection.get_or_insert_with(|| app.record());
+        app.respond(i, json!([]));
+        let pts = receive(reader, &mut stream);
+        assert_eq!(pts.wrapping_sub(*first.get_or_insert(pts)), ms as u32 * 90);
+        if i == 0 {
+            assert_eq!(app.state(1)["ok"], true);
+        }
+    }
+    assert_eq!(decode(&stream).len(), 20);
+    assert!(app.media.accept().is_err());
+    app.stop();
+}
+
+#[test]
+fn unsupported_update_preserves_the_active_rtsp_connection() {
+    let mut app = Fixture::new();
+    let dims = (16_386, 128);
+    app.frame(1, 0, 0, dims);
+    let mut reader = app.record();
+    let mut stream = Vec::new();
+    app.respond(0, json!([]));
+    receive(&mut reader, &mut stream);
+    assert_eq!(app.state(1)["ok"], true);
+    app.update(2, dims.0);
+    app.frame(1, 1, 100_000_000, dims);
+    let state = app.state(2);
+    assert_eq!(state["error"], "unsupported_resolution");
+    assert_eq!(state["restored"], true);
+    app.respond(1, json!([]));
+    receive(&mut reader, &mut stream);
+    assert_eq!(decode(&stream).len(), 2);
+    assert!(app.media.accept().is_err());
+    app.stop();
+}
+
+#[test]
+fn detector_restart_invalidates_coordinates_within_the_same_window() {
+    let mut app = Fixture::new();
+    let dims = (64, 48);
+    app.frame(1, 0, 0, dims);
+    let mut reader = app.record();
+    let mut stream = Vec::new();
+    app.respond(0, json!([[0, 0, 64, 48]]));
+    receive(&mut reader, &mut stream);
+    assert_eq!(app.state(1)["ok"], true);
+    app.mgmt
+        .send_msg(&json!({"type":"detector_reset"}))
+        .unwrap();
+    // The management reader rejects this invalid update synchronously. Its
+    // response confirms the preceding reset was read before the next picture.
+    app.update(2, 1);
+    assert_eq!(app.state(2)["error"], "invalid_settings");
+    app.frame(1, 1, 34_000_000, dims);
+    receive(&mut reader, &mut stream);
+    assert!(app.detector.accept().is_err());
+    app.frame(1, 2, 100_000_000, dims);
+    app.respond(2, json!([[0, 0, 64, 48]]));
+    receive(&mut reader, &mut stream);
+    let frames = decode(&stream);
+    assert_eq!(frames.len(), 3);
+    for (i, frame) in frames.iter().enumerate() {
+        let contrast = frame.y[24 * 64 + 20].abs_diff(frame.y[24 * 64 + 28]);
+        assert_eq!(contrast > 140, i == 1);
+    }
+    assert!(app.stop().contains("error=detector_reset"));
+}
+
+#[test]
 fn failed_restore_ends_publication_without_local_retry() {
     let mut app = Fixture::new();
     app.frame(1, 0, 0, (64, 48));
