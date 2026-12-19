@@ -58,6 +58,7 @@
 | D52 | `gate-vlm-client`는 이미 실행 중인 로컬 VLM의 [OpenAI 호환 API](audit.md#로컬-vlm의-openai-호환-api)를 호출한다. | 판정용 이미지 한 장과 YAML 프롬프트는 설정한 로컬 서버에만 보낸다. 호출이 실패하면 재시도하거나 외부 서비스로 전환하지 않는다. |
 | D53 | `gate-vlm-client`는 [Chat Completions와 Responses](audit.md#로컬-vlm의-openai-호환-api)를 모두 지원한다. 호출 경로는 `POST /v1/chat/completions`와 `POST /v1/responses`다. | 판정 요청 한 건은 선택한 경로로 한 번만 보낸다. D22·D52에 따라 실패해도 다른 경로로 재전송하지 않는다. |
 | D54 | 로컬 VLM의 [호출 방식은 환경변수로 선택](d315aop.md#vlm-호출-방식-선택)한다. 환경변수를 지정하지 않으면 **Chat Completions**를 사용한다. | Responses는 명시적으로 선택할 때 사용한다. 호출 실패 시에는 D53을 따른다. |
+| D55 | [로컬 vLLM 서버의 접속 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id)는 모두 환경변수로 지정한다. | D53의 두 API에서 같은 접속 주소와 모델 ID를 사용한다. `gate-vlm-client`는 지정한 모델 ID를 요청의 `model` 필드에 넣는다. |
 
 ## 설계 제안
 
@@ -73,7 +74,7 @@
 | 송출 FPS 기본값 | 시작 요청에서 FPS를 생략하면 30 FPS를 적용한다. | 요청별로 10~30 FPS 범위에서 조절할 수 있다. |
 | 판정 소스 | 환경변수 `AUDIT_SOURCE_ID`로 [등록된 입력 ID 하나](streaming.md#카메라와-비디오-설정-예시)를 지정한다. 값이 없거나 잘못되면 판정만 시작하지 않고 설정 오류를 기록한다. | 다른 입력을 임의로 검사하지 않고 유효한 채널의 송출은 유지한다. |
 | 판정 | [audit YAML](audit.md)과 판정 소스 설정을 분리한다. | 검사 기준을 바꿔도 송출 대상과 카메라 설정을 유지한다. |
-| VLM 호출 | `gate-vlm-client`가 기동 시 [환경변수 `VLM_API_MODE`](d315aop.md#vlm-호출-방식-선택)를 읽고 요청의 `stream`을 `false`로 지정하는 안이다. | 선택한 API에 맞춰 이미지와 프롬프트를 보내고 응답 전체를 한 번에 받는다. |
+| VLM 호출 | `gate-vlm-client`가 기동 시 [서버 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id)를 `VLM_BASE_URL`과 `VLM_MODEL_ID`에서 읽고 [호출 방식](d315aop.md#vlm-호출-방식-선택)은 `VLM_API_MODE`에서 읽는 안이다. | 접속 설정과 audit YAML을 분리한다. `stream`은 `false`로 두어 응답 전체를 한 번에 받는다. |
 | 판정 큐 | `gate-audit`가 단일 소스의 FIFO에 대기 건수, 총 바이트 수, 메모리 사용 한도를 따로 적용한다. | 입력 해상도가 바뀌어도 메모리와 임시 공간 사용량을 제한한다. |
 | 모듈 | [`gate-filter`와 `gate-storage`](../modules/README.md)를 별도 Rust 바이너리로 추가 | 표본 비교, VLM 요청, 디스크 쓰기와 만료 정리의 대기열을 분리한다. |
 | 보관 설정 | 시작 시 `AUDIT_RETENTION_DAYS`, 실행 중 `storage.yaml`의 `retention_days`로 변경 | 컨테이너를 재시작하지 않고 보관 기간을 조정할 수 있다. |
@@ -83,7 +84,7 @@
 | ID | 질문 | 답에 따라 달라지는 부분 |
 | --- | --- | --- |
 | Q03 | 실제로 사용할 audit 프롬프트와 기대 결과 예시는 무엇인가? 한 장으로 판단하기 어려울 때는 어떤 응답을 받을까? | YAML 필드, 결과 값과 판단 불가 처리 |
-| Q04 | 로컬 VLM의 접속 주소, 모델 ID, 이미지 인코딩, 인증 방식과 응답 기한은 어떻게 정할까? | `gate-vlm-client`의 실행 설정과 호출 기한 |
+| Q04 | 로컬 VLM 호출 시 이미지 인코딩, 인증 방식과 응답 기한은 어떻게 정할까? | `gate-vlm-client`의 이미지 변환, 인증 처리와 호출 기한 |
 
 ## 기술 검증이 남은 항목
 

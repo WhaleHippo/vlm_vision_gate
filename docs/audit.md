@@ -67,7 +67,7 @@ audit:
     reason에는 화면에서 확인한 근거를 한 문장으로 적으세요.
 ```
 
-1. 컨테이너 시작 시 호스트의 `audit.yaml`을 읽기 전용으로 마운트한다. 예시 경로는 `/etc/vision-gate/audit.yaml`이다. [판정 소스 ID](d315aop.md#판정-소스-지정)와 VLM 접속 정보는 프롬프트 밖에서 관리한다.
+1. 컨테이너 시작 시 호스트의 `audit.yaml`을 읽기 전용으로 마운트한다. 예시 경로는 `/etc/vision-gate/audit.yaml`이다. [판정 소스 ID](d315aop.md#판정-소스-지정)와 [로컬 VLM의 접속 주소 및 모델 ID](d315aop.md#vlm-접속-주소와-모델-id)는 환경변수로 지정한다.
 2. `gate-audit`는 지원하는 문서 버전, 필수 필드, 자료형, 비어 있지 않은 프롬프트를 확인한다. 중복 키, 알 수 없는 필드, 유효하지 않은 YAML은 거부한다. 설정이 잘못되면 검사를 시작하지 않고 오류 위치를 기록한다. 송출 요청은 독립적으로 처리한다.
 3. `gate-audit`는 큐에 넣을 때 `audit.id`와 `audit.revision`을 프롬프트와 함께 보관한다. `version`은 YAML 구조의 버전이고 `revision`은 검사 기준의 개정 번호다.
 4. `gate-vlm-client`가 [로컬 VLM의 OpenAI 호환 API](#로컬-vlm의-openai-호환-api)로 이미지 한 장과 `audit.prompt`를 보내고 응답에서 판정 내용을 꺼낸다.
@@ -75,11 +75,11 @@ audit:
 
 ## 로컬 VLM의 OpenAI 호환 API
 
-[D52~D54](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 로컬 VLM의 [호출 방식을 환경변수로 선택](d315aop.md#vlm-호출-방식-선택)한다. 기본값은 Chat Completions이며 Responses도 지원한다. **판정 요청 한 건은 선택한 경로로 한 번만 보낸다.** 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답에는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
+[D52~D55](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 환경변수에서 [서버 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id), [호출 방식](d315aop.md#vlm-호출-방식-선택)을 읽는다. 기본값은 Chat Completions이며 Responses도 지원한다. **판정 요청 한 건은 선택한 경로로 한 번만 보낸다.** 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답에는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
 
 [vLLM의 OpenAI 호환 서버](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/)는 두 경로를 모두 제공한다. 실제로 사용하는 vLLM 버전과 모델에서 이미지 한 장과 텍스트를 함께 처리할 수 있는지 확인한다. Chat Completions에는 모델에 맞는 채팅 템플릿이 필요하다.
 
-아래는 [이미지 입력 규격](https://developers.openai.com/api/docs/guides/images-vision)에 맞춘 **설계 예시**다. `model`에는 로컬 서버의 모델 ID를 넣고 `stream`은 `false`로 둔다. 두 방식 모두 큐에 등록한 `audit.prompt`와 블러 전 판정용 이미지 한 장을 보낸다. 이미지는 [Base64 데이터 URL](https://docs.vllm.ai/en/stable/features/multimodal_inputs/)로 넣는 안이다.
+아래는 [이미지 입력 규격](https://developers.openai.com/api/docs/guides/images-vision)에 맞춘 **설계 예시**다. 두 API 모두 `model`에는 `VLM_MODEL_ID` 값을 넣고 `stream`은 `false`로 둔다. 큐에 등록한 `audit.prompt`와 블러 전 판정용 이미지 한 장을 보낸다. 이미지는 [Base64 데이터 URL](https://docs.vllm.ai/en/stable/features/multimodal_inputs/)로 넣는 안이다.
 
 | 항목 | [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) | [Responses](https://developers.openai.com/api/docs/guides/text) |
 | --- | --- | --- |
@@ -93,7 +93,7 @@ Responses의 `output`에는 추론 정보가 먼저 올 수 있다. [응답 구�
 
 HTTP 오류, 응답 기한 초과, 거부·미완료 응답, 판정 내용 누락이나 형식 오류는 [호출 실패](#판정-큐와-순차-처리)로 처리한다. 클라이언트의 자동 재시도를 끄고 다른 경로로 재전송하지 않는다. 오류를 기록한 뒤 다음 요청으로 넘어간다.
 
-로컬 VLM의 접속 주소, 모델 ID, 이미지 인코딩, 인증 방식과 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
+이미지 인코딩, 인증 방식과 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
 
 ## 결과 예시
 

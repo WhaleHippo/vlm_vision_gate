@@ -12,6 +12,7 @@
 | 여러 입력 중 기동 시 한 소스만 검사하도록 지정하는 방법 | [판정 소스 지정](d315aop.md#판정-소스-지정) |
 | VLM 응답 대기 중 새 후보를 비교하고 유사한 프레임을 걸러내는 방법 | [판정 전처리와 프레임 선별](preprocessing.md) |
 | VLM 입력 크기, YAML 프롬프트, 판정 큐와 로컬 VLM의 OpenAI 호환 API | [Audit 프롬프트와 판정](audit.md) |
+| 로컬 vLLM 서버 주소와 모델 ID를 환경변수로 지정하는 방법 | [VLM 접속 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id) |
 | Chat Completions 기본값과 Responses 선택 예시 | [VLM 호출 방식 선택](d315aop.md#vlm-호출-방식-선택) |
 | 기동 시 판정 큐의 최대 건수와 전체 용량, 메모리 한도 지정 | [판정 큐 환경변수 제안](d315aop.md#판정-큐-환경변수-제안) |
 | `image.webp`와 `result.json` 저장 예시, 사진별 얼굴 블러와 보관 기간 변경 | [판정 결과와 사진 보관](storage.md) |
