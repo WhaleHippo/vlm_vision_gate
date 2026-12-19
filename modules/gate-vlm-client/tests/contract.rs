@@ -340,6 +340,12 @@ fn api_paths_and_codecs_match_the_same_padded_image_and_raw_answer() {
 
 #[test]
 fn authentication_failures_and_redirects_never_resend() {
+    let other = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    other.set_nonblocking(true).unwrap();
+    let redirect = format!(
+        "307 Temporary Redirect\r\nLocation: http://{}/v1/escape",
+        other.local_addr().unwrap()
+    );
     for mode in ["responses", "chat_completions"] {
         for key in [None, Some(""), Some("test-token")] {
             let node = Node::launch(
@@ -352,10 +358,15 @@ fn authentication_failures_and_redirects_never_resend() {
                 true,
             );
             let peer = node.connect();
-            for (id, status) in [
-                ("a", "401 Unauthorized"),
-                ("b", "403 Forbidden"),
-                ("c", "307 Temporary Redirect\r\nLocation: /v1/escape"),
+            for (id, status, error) in [
+                ("a", "401 Unauthorized", "authentication"),
+                ("b", "403 Forbidden", "authentication"),
+                (
+                    "c",
+                    "307 Temporary Redirect\r\nLocation: /v1/escape",
+                    "http_status",
+                ),
+                ("d", redirect.as_str(), "http_status"),
             ] {
                 let msg = infer(&peer, id, 5);
                 let (stream, _, auth, _) = node.request();
@@ -365,15 +376,75 @@ fn authentication_failures_and_redirects_never_resend() {
                     assert!(auth.is_empty());
                 }
                 reply(stream, status, "test-token").unwrap();
-                let error = if id == "c" {
-                    "http_status"
-                } else {
-                    "authentication"
-                };
                 assert_eq!(peer.recv().unwrap().msg, response(&msg, Some(error)));
             }
+            let msg = infer(&peer, "ok", 5);
+            reply(
+                node.request().0,
+                "200 OK",
+                &answer(mode == "responses", ANSWER).to_string(),
+            )
+            .unwrap();
+            expect_answer(&peer, &msg);
             node.stop();
+            assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         }
+    }
+}
+
+#[test]
+fn connection_refusal_fails_one_request_and_the_next_can_connect() {
+    // Reserve a port on an outgoing connection so nothing can listen on
+    // the configured address while the first request is in flight.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut reserved = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let addr = reserved.local_addr().unwrap();
+    let mut node = Node::launch(
+        |cmd| {
+            cmd.env("VLM_BASE_URL", format!("http://{addr}"));
+        },
+        true,
+    );
+    let peer = node.connect();
+    let first = infer(&peer, "refused", 5);
+    assert_eq!(
+        peer.recv().unwrap().msg,
+        response(&first, Some("http_error"))
+    );
+
+    // Close the opposite end first so the reserved port can be rebound.
+    drop(listener.accept().unwrap());
+    reserved.set_read_timeout(Some(WAIT)).unwrap();
+    assert_eq!(reserved.read(&mut [0]).unwrap(), 0);
+    drop(reserved);
+    node.http = TcpListener::bind(addr).unwrap();
+    node.http.set_nonblocking(true).unwrap();
+    let next = infer(&peer, "next", 5);
+    let (stream, line, ..) = node.request();
+    assert_eq!(line, "POST /v1/chat/completions HTTP/1.1");
+    reply(stream, "200 OK", &answer(false, ANSWER).to_string()).unwrap();
+    expect_answer(&peer, &next);
+    node.stop();
+}
+
+#[test]
+fn local_and_remote_servers_do_not_need_to_be_reachable_at_startup() {
+    for base in [
+        "http://localhost:8000/v1",
+        "http://[::1]/",
+        "http://192.0.2.14:8080",
+        "http://[2001:db8::1]:8080/v1/",
+        "http://example.org/v1",
+        "http://vlm-1.example.invalid:65535/v1",
+        "http://vlm:8000",
+    ] {
+        Node::launch(
+            |cmd| {
+                cmd.env("VLM_BASE_URL", base);
+            },
+            true,
+        )
+        .stop();
     }
 }
 
@@ -381,10 +452,26 @@ fn authentication_failures_and_redirects_never_resend() {
 fn invalid_settings_fail_before_ready_and_before_http() {
     for (name, value) in [
         ("VLM_BASE_URL", None),
-        ("VLM_BASE_URL", Some("http://example.org/v1")),
+        ("VLM_BASE_URL", Some("https://example.org/v1")),
+        ("VLM_BASE_URL", Some("http://example.org/api/v1")),
+        ("VLM_BASE_URL", Some("http://example.org/v1?key=test-token")),
+        ("VLM_BASE_URL", Some("http://example.org/v1#fragment")),
+        (
+            "VLM_BASE_URL",
+            Some("http://user:test-token@example.org/v1"),
+        ),
         ("VLM_BASE_URL", Some("http://test-token@127.0.0.1/v1")),
         ("VLM_BASE_URL", Some("http://127.0.0.1/v1/v1")),
         ("VLM_BASE_URL", Some("http://127.0.0.1:0/v1")),
+        ("VLM_BASE_URL", Some("http://example.org:65536/v1")),
+        ("VLM_BASE_URL", Some("http://example.org:+80/v1")),
+        ("VLM_BASE_URL", Some("http://example.org:abc/v1")),
+        ("VLM_BASE_URL", Some("http://example.org:/v1")),
+        ("VLM_BASE_URL", Some("http://:8000/v1")),
+        ("VLM_BASE_URL", Some("http://vlm..example.org/v1")),
+        ("VLM_BASE_URL", Some("http://999.0.2.1/v1")),
+        ("VLM_BASE_URL", Some("http://0.0.0.0/v1")),
+        ("VLM_BASE_URL", Some("http://[ff02::1]/v1")),
         ("VLM_MODEL_ID", None),
         ("VLM_MODEL_ID", Some("   ")),
         ("VLM_API_MODE", Some("")),

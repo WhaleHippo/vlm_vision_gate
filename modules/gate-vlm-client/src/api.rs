@@ -8,7 +8,7 @@ use image::{
 use serde_json::{Value, json};
 use std::{
     env,
-    net::{IpAddr, UdpSocket},
+    net::IpAddr,
     time::{Duration, Instant},
 };
 use ureq::{
@@ -48,28 +48,43 @@ fn setting(name: &'static str, default: &str) -> Result<String> {
     }
 }
 
-// Host networking: accept localhost or a numeric address on this host.
-// A successful local bind checks the latter without sending a datagram.
+// Validate syntax only. DNS resolution belongs to the timed HTTP request,
+// so a temporary lookup failure does not prevent the node from starting.
+fn valid_host(host: &str) -> bool {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return ip.is_ipv6() == host.starts_with('[') && !ip.is_unspecified() && !ip.is_multicast();
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && name.bytes().any(|b| b.is_ascii_alphabetic())
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 fn endpoint(base: &str, mode: Mode) -> Option<Uri> {
     if base.contains('#') {
         return None;
     }
     let base: Uri = base.parse().ok()?;
     let authority = base.authority()?;
-    let host = authority.host();
     if base.scheme_str() != Some("http")
         || !matches!(base.path().trim_end_matches('/'), "" | "/v1")
         || base.query().is_some()
         || authority.as_str().contains('@')
-        || (authority.as_str() != host && authority.port_u16().unwrap_or(0) == 0)
+        || !valid_host(authority.host())
     {
         return None;
     }
-    if !host.eq_ignore_ascii_case("localhost") {
-        let ip: IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
-        if !ip.is_loopback()
-            && (ip.is_unspecified() || ip.is_multicast() || UdpSocket::bind((ip, 0)).is_err())
-        {
+    let suffix = authority.as_str().strip_prefix(authority.host())?;
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
             return None;
         }
     }
