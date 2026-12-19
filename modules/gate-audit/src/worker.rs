@@ -77,7 +77,7 @@ struct Sending {
 struct Storage(Vec<Sending>);
 
 impl Storage {
-    fn submit(&mut self, path: &Path, query: Value, original: Buffer) -> Result<(), &'static str> {
+    fn submit(&mut self, path: &Path, query: Value, original: &Buffer) -> Result<(), &'static str> {
         let bytes = original.bytes().len();
         if self.0.len() >= STORE_ITEMS
             || self.0.iter().map(|s| s.bytes).sum::<usize>() + bytes > STORE_BYTES
@@ -88,9 +88,8 @@ impl Storage {
         let socket = Socket::connect(path).map_err(|_| "store_unavailable")?;
         socket
             .set_nonblocking(true)
-            .and_then(|()| socket.send(&query, &[&original]))
+            .and_then(|()| socket.send(&query, &[original]))
             .map_err(|_| "store_send_failed")?;
-        drop(original);
         self.0.push(Sending {
             query,
             socket,
@@ -127,19 +126,19 @@ impl Storage {
 fn infer(
     config: &Config,
     m: &Value,
-    image: Buffer,
+    image: &Buffer,
+    prompt: &str,
     storage: &mut Storage,
     stop: &OnceLock<Instant>,
 ) -> Result<Verdict, &'static str> {
     let mut query = request(m, "infer", "inference");
-    query["prompt"] = json!(config.script.prompt);
+    query["prompt"] = json!(prompt);
     query["timeout_seconds"] = json!(config.timeout.as_secs());
     let socket = Socket::connect(&config.routes.vlm_socket).map_err(|_| "infer_unavailable")?;
     socket
         .set_write_timeout(Some(POLL))
-        .and_then(|()| socket.send(&query, &[&image]))
+        .and_then(|()| socket.send(&query, &[image]))
         .map_err(|_| "infer_send_failed")?;
-    drop(image);
     let start = Instant::now();
     let watchdog = config.timeout + IPC_GRACE;
     loop {
@@ -173,38 +172,46 @@ fn infer(
 
 pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
     let mut storage = Storage::default();
-    while stop.get().is_none() {
+    'frames: while stop.get().is_none() {
         storage.poll();
         let Some(Job {
-            msg,
+            mut msg,
+            scripts,
             original,
             inference,
-        }) = jobs.next(&config.script, POLL)
+        }) = jobs.next(POLL)
         else {
             continue;
         };
-        if stop.get().is_some() {
-            break;
-        }
-        let start = Instant::now();
-        let answer = infer(config, &msg, inference, &mut storage, stop);
-        eprintln!(
-            "gate-audit source={} session={} frame={} request={} elapsed_ms={} {}",
-            msg["source_id"],
-            msg["session_id"],
-            msg["frame_id"],
-            msg["request_id"],
-            start.elapsed().as_millis(),
-            answer.as_ref().err().copied().unwrap_or("validated")
-        );
-        if let Ok(answer) = answer {
+        // FD identity is tied to the frame, role and layout. Reuse this one
+        // immutable pair for all calls and let SCM_RIGHTS transfer each copy.
+        let first_id = msg["request_id"].as_str().unwrap().to_owned();
+        for (index, script) in scripts.iter().enumerate() {
+            if stop.get().is_some() {
+                break 'frames;
+            }
+            if index != 0 {
+                msg["request_id"] = json!(format!("{first_id}-{}", index + 1));
+            }
+            let start = Instant::now();
+            let answer = infer(config, &msg, &inference, &script.prompt, &mut storage, stop);
+            eprintln!(
+                "gate-audit source={} session={} frame={} request={} elapsed_ms={} {}",
+                msg["source_id"],
+                msg["session_id"],
+                msg["frame_id"],
+                msg["request_id"],
+                start.elapsed().as_millis(),
+                answer.as_ref().err().copied().unwrap_or("validated")
+            );
+            let Ok(answer) = answer else { continue };
             let mut query = request(&msg, "store", "original");
-            query["audit_id"] = json!(config.script.id);
-            query["revision"] = json!(config.script.revision);
+            query["audit_id"] = json!(script.id);
+            query["revision"] = json!(script.revision);
             query["status"] = json!("ok");
             query["verdict"] = json!(answer.verdict);
             query["reason"] = json!(answer.reason);
-            if let Err(reason) = storage.submit(&config.routes.storage_socket, query, original) {
+            if let Err(reason) = storage.submit(&config.routes.storage_socket, query, &original) {
                 eprintln!("gate-audit request={} {reason}", msg["request_id"]);
             }
         }
