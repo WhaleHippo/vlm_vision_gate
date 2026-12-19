@@ -22,7 +22,7 @@ MediaMTX는 외부 배포 바이너리로 포함한다. `gate-stream`이 게시�
 
 1. `gate-supervisor`가 입력별 고유 ID를 확인하고 [통신 채널](../docs/ipc.md)을 준비한다. 지정한 검사 ID가 존재하지 않으면 해당 검사 설정을 거부하고 다른 입력을 자동 선택하지 않는다.
 2. `gate-control`, MediaMTX, `gate-yunet`을 준비한다. 모든 채널은 송출 중지 상태다. 유효한 [시작 요청](../docs/streaming.md)이 들어올 때만 해당 `gate-stream`을 실행하고 입력을 구독한다. YuNet 준비 전에는 검출 실패 정책을 적용한다.
-3. `gate-storage`가 [저장 마운트와 보관 기간](../docs/storage.md)을 확인한다. 마운트가 없어도 판정과 송출을 시작할 수 있다. `gate-audit`는 [큐 용량 환경변수](../docs/d315aop.md#판정-큐-환경변수-제안)와 [audit YAML](../docs/audit.md)을 검증한다. `gate-vlm-client`가 준비되면 `gate-filter`가 선택된 입력의 표본을 받는다. YAML 오류나 기존 VLM 연결 실패는 검사 경로에만 반영한다.
+3. `gate-storage`가 [결과 마운트와 보관 기간](../docs/storage.md)을 확인한다. 마운트가 없어도 판정과 송출을 시작할 수 있다. 컨테이너 기동 시 `gate-audit`는 [이전 실행의 큐 임시 파일](../docs/storage.md#판정-대기용-임시-파일)을 정리하고 빈 큐를 준비한다. [큐 용량 환경변수](../docs/d315aop.md#판정-큐-환경변수-제안)와 [audit YAML](../docs/audit.md)을 검증하고 `gate-vlm-client`가 준비되면 `gate-filter`가 새 표본을 받는다. YAML 오류나 기존 VLM 연결 실패는 검사 경로에만 반영한다.
 4. 명시적 중지 시 지정한 채널만, 마지막 스트리밍용 SSH 터널 종료 시 모든 채널의 송출 요청을 무효화하고 `gate-stream`의 게시와 프레임 구독을 끝낸다. 입력의 검사 상태와 저장용 YuNet 작업은 유지한다.
 5. 컨테이너 종료 신호를 받으면 새 제어·입력·추론 요청을 멈추고 활성 송출을 정리한다. 진행 중인 판정과 저장은 정해진 기한까지만 기다린다. 저장용 검출을 마친 뒤 `gate-yunet`을 종료하고 버퍼와 소켓을 반납한 뒤 PID 1이 자식 프로세스를 회수한다.
 
