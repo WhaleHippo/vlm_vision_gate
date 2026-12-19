@@ -62,7 +62,7 @@ flowchart TB
         I -->|"지정한 소스 한 개<br/>0.5~1.0초마다 한 장"| F["gate-filter<br/>품질 검사 · 유사 프레임 제외"]
         F <-->|"판정용 이미지와 원본 전송<br/>등록 결과 수신"| A["gate-audit<br/>프롬프트 결합 · FIFO 판정 큐"]
         A <-->|"메모리 부족 시"| Q[("컨테이너 내부<br/>대기용 임시 파일")]
-        A -->|"결과와 원본"| D["gate-storage<br/>사진 블러 · 보관 관리"]
+        A -->|"결과와 원본"| D["gate-storage<br/>사진 블러 · 보관 · 결과 전송"]
         D <-->|"저장 사진마다 검출"| Y
         A <-->|"한 건씩 요청 · 응답"| V["gate-vlm-client"]
     end
@@ -70,10 +70,14 @@ flowchart TB
     H -->|"SSH 터널"| R["외부 시청자"]
     P["audit.yaml"] --> A
     V <-->|"로컬 호출"| L["기존 로컬 VLM"]
-    D -->|"무손실 WebP와 판정 결과"| B["호스트 SSD/HDD"]
+    D -->|"JSON · WebP 저장"| B["호스트 SSD/HDD"]
+    D -->|"저장 후 TCP 전송"| T["결과 전용 SSH 터널"]
+    T -->|"같은 요청의 JSON과 WebP"| E["외부 수신 프로그램"]
 ```
 
 위 그림은 영상과 판정 데이터의 이동 방향을 보여준다. [자체 Rust 바이너리 9종](../modules/README.md) 중 `gate-supervisor`는 `gate-control`, 그림에 나온 작업용 바이너리 7종과 외부 미디어 서버 [MediaMTX](https://github.com/bluenviron/mediamtx)를 관리한다. 기존 로컬 VLM, SSH 서버, 영구 저장소는 호스트에 둔다.
+
+[판정 결과 수신](storage.md#tcp-판정-결과-수신)은 송출을 요청하지 않아도 가능하다. 외부 프로그램이 TCP에 연결한 뒤 새로 저장된 파일 쌍만 받는다. 그림의 결과 전용 SSH 터널은 [접속 방식 제안](d315aop.md#호스트와-컨테이너의-경계)이며 스트리밍용 터널 수에 포함하지 않는다.
 
 ## 입력 해상도와 처리 크기
 
@@ -117,6 +121,7 @@ sequenceDiagram
     participant A as gate-audit
     participant V as gate-vlm-client
     participant D as gate-storage
+    participant E as 외부 수신 프로그램
     par 송출 요청 채널
         I->>S: 송출할 프레임
         opt 10 FPS 이하이거나 100ms 구간의 첫 프레임
@@ -162,6 +167,9 @@ sequenceDiagram
         end
         D->>D: 무손실 WebP 인코딩 후 결과와 함께 저장
         D-->>A: 요청 ID별 저장 상태
+        opt 저장 완료 시 TCP 수신자 연결 중
+            D-)E: 같은 요청의 JSON과 WebP를 비동기 전송
+        end
     end
 ```
 
@@ -173,3 +181,4 @@ sequenceDiagram
 - **입력 단절** — 재연결 시 해당 입력의 [세션](ipc.md)을 바꾸고 검출 좌표를 초기화한다. 판정 소스가 끊겨도 다른 소스로 전환하지 않는다. 해당 소스가 재연결되면 비교 기준을 비우고 첫 정상 이미지를 한 번 판정한다. 유한한 파일의 정상 종료는 재연결 대상에서 제외한다.
 - **송출 장애** — 인코더나 MediaMTX 복구 시 스트리밍용 SSH 터널이 남아 있으면 유효한 요청이 있는 채널만 다시 게시한다. 중지된 채널의 복구 요청은 폐기한다. 로컬 판정은 계속한다.
 - **저장 장애** — 입력과 중계, 새 VLM 판정을 계속한다. [저장 실패](storage.md#저장-실패와-복구)는 판정 상태와 구분해 로그에만 남긴다.
+- **TCP 수신 지연·단절** — [결과 전송 대기량](storage.md#저장과-전송-분리-제안)을 제한한다. 전송에 실패해도 저장된 파일 쌍은 유지하며 다음 판정과 저장을 계속한다.
