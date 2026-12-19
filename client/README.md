@@ -15,6 +15,20 @@ cargo run --release --locked
 - SSH 모드에서는 PATH에 OpenSSH 클라이언트(`ssh`)가 있어야 한다. RTSP over TCP와 H.264 재생은 앱에서 처리한다.
 - `cargo build --release --locked`로 빌드한 실행 파일은 `client/target/release/vision-gate-client`다. Windows에서는 파일명 뒤에 `.exe`가 붙는다.
 
+### WSL 2에서 실행할 때
+
+**WSL에 GUI 패키지를 설치하기 어려우면** Gate는 WSL에서 그대로 실행하고 Windows에서 `vision-gate-client.exe`를 실행한다. [Windows에서 WSL의 localhost에 접근할 수 있는 환경](https://learn.microsoft.com/ko-kr/windows/wsl/networking)에서는 **호스트 직접 연결**을 선택하고 `127.0.0.1`과 Gate의 포트를 사용한다. Windows x64 MSVC 대상으로 교차 빌드한 경우 실행 파일은 `client/target/x86_64-pc-windows-msvc/release/vision-gate-client.exe`에 있다. 실행 파일은 저장소에 포함되지 않는다.
+
+WSL 안에서 Linux용 클라이언트를 실행하려면 [WSLg](https://learn.microsoft.com/ko-kr/windows/wsl/tutorials/gui-apps)와 배포판에 설치된 [Tauri의 Linux 의존성](https://v2.tauri.app/start/prerequisites/#linux)이 필요하다. Ubuntu 24.04에서 다음 문제를 확인했다.
+
+| 증상 | 확인할 항목 |
+| --- | --- |
+| 빌드 중 `Could not run … pkg-config` 또는 `gdk-3.0` 탐색 실패 | `pkg-config --modversion gtk+-3.0 webkit2gtk-4.1`로 확인한다. `pkg-config`와 `libwebkit2gtk-4.1-dev`가 필요하다. |
+| 실행 시 `libwebkit2gtk-4.1.so.0`, `libjavascriptcoregtk-4.1.so.0`, `libsoup-3.0.so.0`을 찾지 못함 | Linux 실행 파일만 복사하면 런타임 라이브러리가 빠질 수 있다. `client/`에서 `ldd target/release/vision-gate-client`로 누락 여부를 확인한다. |
+| `Failed to initialize gtk backend!` | WSLg 디스플레이에 접근할 수 있는 터미널에서 실행한다. Wayland 연결에 문제가 있고 X11을 사용할 수 있으면 `GDK_BACKEND=x11 cargo run --release --locked`로 실행한다. |
+
+GUI 없이 통신과 재생 코드만 확인하려면 [테스트](#테스트)의 `--no-default-features` 명령을 사용한다.
+
 ## 연결
 
 ### 호스트에서 바로 확인하기
