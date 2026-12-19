@@ -1,0 +1,19 @@
+[workspace]
+members = [
+    "modules/gate-supervisor",
+    "modules/gate-control",
+    "modules/gate-ingest",
+    "modules/gate-stream",
+    "modules/gate-yunet",
+    "modules/gate-filter",
+    "modules/gate-audit",
+    "modules/gate-vlm-client",
+    "modules/gate-storage",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false

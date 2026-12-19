@@ -28,11 +28,11 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
   can check crate licenses. Review bundled native libraries separately.
 - Match the cross-linker and sysroot to the [target Jetson environment](https://docs.nvidia.com/jetson/archives/r39.2/ApiReference/cross_platform_support.html).
   Check the reported BSP version before selecting headers and libraries.
-- Once the Cargo workspace exists, use `cargo test --workspace --release`
-  for host tests. With the target toolchain configured, the proposed ARM64
-  build is `cargo build --workspace --bins --release --target aarch64-unknown-linux-gnu`.
+- Use `cargo test --workspace --release --locked` for host tests.
+  With the target toolchain configured, the proposed ARM64
+  build is `cargo build --workspace --bins --release --locked --target aarch64-unknown-linux-gnu`.
   Use [`--locked`](https://doc.rust-lang.org/cargo/commands/cargo-build.html)
-  for reproducible dependency resolution when a lockfile is committed.
+  for reproducible dependency resolution with the committed lockfile.
 - Report host test results, cross-build results and outstanding hardware
   checks separately. For documentation changes, check links and examples.
 

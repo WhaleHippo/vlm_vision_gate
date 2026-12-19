@@ -142,11 +142,11 @@ dpkg-query -W nvidia-l4t-core
 2. **실행 단계**에는 호스트와 호환되는 ARM64 기반 이미지에 release 바이너리, 필요한 실행 라이브러리, 버전과 체크섬을 고정한 [MediaMTX Linux ARM64 바이너리](https://mediamtx.org/docs/kickoff/install)를 넣는다. 컴파일러와 빌드용 sysroot는 제외한다.
 3. **컨테이너 시작 시** [주 프로세스의 자식 관리 책임](https://docs.docker.com/engine/containers/multi-service_container/)을 `gate-supervisor`가 맡는다. 실행 설정과 가중치는 읽기 전용으로 연결하고 기존 VLM에는 클라이언트로만 접속한다.
 
-아래는 Cargo 워크스페이스와 빌드 환경을 구성한 뒤 사용할 명령 예시다. 첫 줄은 개발 호스트에서 실행 가능한 테스트, 두 번째 줄은 ARM64 대상 빌드다.
+[워크스페이스 루트](../Cargo.toml)에서 첫 줄로 호스트 테스트를 실행한다. 두 번째 줄은 대상 BSP에 맞는 크로스 빌드 환경을 준비한 뒤 사용한다.
 
 ```sh
-cargo test --workspace --release
-cargo build --workspace --bins --release --target aarch64-unknown-linux-gnu
+cargo test --workspace --release --locked
+cargo build --workspace --bins --release --target aarch64-unknown-linux-gnu --locked
 ```
 
 ## 의존성과 라이선스

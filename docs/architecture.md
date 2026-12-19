@@ -4,7 +4,7 @@
 
 ## 송출 제어와 재생
 
-아래는 A와 B가 각각 [스트리밍용 SSH 터널](streaming.md#ssh-터널-종료-감지안)을 열고 같은 채널을 제어하는 예시다. 장치 내부에서 제어 포트에 직접 접속한 프로그램도 별도 인증 없이 두 연결과 같은 명령을 보낼 수 있다. 포트 번호와 터널 등록 방식은 설계 제안이다.
+아래는 A와 B가 각각 [스트리밍용 SSH 터널](streaming.md#ssh-터널-종료-감지안)을 열고 같은 채널을 제어하는 예시다. 장치 내부에서 제어 포트에 직접 접속한 프로그램도 별도 인증 없이 두 연결과 같은 명령을 보낼 수 있다. 포트 번호, 터널 등록 방식과 [노드 간 메시지](ipc.md#관리와-송출-제어)는 설계 제안이다.
 
 ```mermaid
 sequenceDiagram
@@ -13,16 +13,20 @@ sequenceDiagram
     participant H as 호스트 SSH
     participant G as gate-control
     participant P as gate-supervisor
+    participant I as gate-ingest
     participant S as gate-stream
     participant M as MediaMTX
     participant R as 시청자
     H->>P: 터널 A와 B 등록
     C->>G: SSH 18555 → 8555 · start
-    G->>P: 제어 연결 ID와 채널별 설정
-    P->>S: 채널 시작
+    G->>P: command · 시작 요청
+    P->>S: configure · 채널 설정
+    S-->>P: ready · 프레임 수신 가능
+    P->>I: subscribe · 송출 구독
+    I-)S: frame · 구독 후 첫 프레임
     S->>M: H.264 영상 게시 · RTSP over TCP
-    S-->>P: 게시 준비 완료
-    P-->>G: 적용값과 경로
+    S-->>P: stream_state · 게시 준비 완료
+    P-->>G: command_result · 적용값과 경로
     G-->>C: 시작 성공
     R->>M: SSH 18554 → 8554 · RTSP 재생 요청
     M-->>R: H.264 영상 · RTSP over TCP
@@ -43,8 +47,10 @@ sequenceDiagram
         H->>P: 마지막 터널 종료 통지
         P->>P: 모든 송출 요청 무효화
     end
-    P->>S: 구독과 인코딩 종료
+    P->>I: unsubscribe · 송출 구독 해제
+    P->>S: shutdown · 인코딩 종료
     S->>M: 게시 종료
+    S-->>P: stopped
 ```
 
 제어·재생 소켓이 모두 닫혀도 스트리밍용 SSH 터널이 남아 있으면 송출을 유지한다. 마지막 터널이 끊기면 전체 송출이 종료된다. 터널을 다시 열어도 새 시작 요청이 있어야 게시한다.
@@ -62,7 +68,7 @@ flowchart TB
         S -->|"입력과 요청 중 낮은 FPS"| M["MediaMTX"]
         S <-->|"채널당 최대 10 FPS"| Y["gate-yunet<br/>CPU 얼굴 검출"]
         I -->|"지정 소스의 후보 큐<br/>0.5~1.0초마다 한 장"| F["gate-filter<br/>품질 검사 · 유사 프레임 제외"]
-        F <-->|"판정용 이미지와 원본 전송<br/>등록 결과 수신"| A["gate-audit<br/>프롬프트 결합 · FIFO 판정 큐"]
+        F <-->|"원본과 판정용 이미지 전송<br/>등록 결과 수신"| A["gate-audit<br/>프롬프트 결합 · FIFO 판정 큐"]
         A <-->|"메모리 부족 시"| Q[("컨테이너 내부<br/>대기용 임시 파일")]
         A -->|"결과와 원본"| D["gate-storage<br/>사진 블러 · 보관 · 결과 전송"]
         D <-->|"저장 사진마다 검출"| Y
@@ -147,22 +153,22 @@ sequenceDiagram
         alt 품질 미달 또는 유사한 프레임
             F->>F: 새 후보 해제
         else 첫 정상 프레임 또는 달라진 장면
-            F->>A: 판정용 이미지와 원본
+            F->>A: enqueue · 원본과 판정용 이미지
             alt FIFO 등록 성공
                 A->>A: 이미지와 프롬프트를 메모리 또는 파일에 등록
-                A-->>F: 등록 확인
+                A-->>F: enqueue_result · 등록 확인
                 F->>F: 비교 기준 갱신
             else 큐 포화 또는 임시 기록 실패
-                A-->>F: 등록 거부
+                A-->>F: enqueue_result · 등록 거부
                 F->>F: 기존 기준 유지
             end
         end
     and 순차 판정
         A->>A: FIFO에서 한 건 꺼내기
-        A->>V: 판정용 이미지 한 장과 audit 프롬프트
-        V-->>A: 응답 또는 오류
+        A->>V: infer · 판정용 이미지 한 장과 audit 프롬프트
+        V-->>A: infer_result · 응답 또는 오류
         alt 유효한 판정
-            A->>D: 판정과 원본을 저장 큐로 전달
+            A->>D: store · 판정과 원본을 저장 큐로 전달
         else 오류 또는 시간 초과
             A->>A: 오류 로그 기록 후 버퍼 해제
         end
@@ -178,7 +184,7 @@ sequenceDiagram
             D->>D: 블러 없는 원본 선택, 실패 사유 기록
         end
         D->>D: 무손실 WebP 인코딩 후 결과와 함께 저장
-        D-->>A: 요청 ID별 저장 상태
+        D-->>A: store_result · 요청 ID와 프레임별 저장 상태
         opt 저장 완료 시 TCP 수신자 연결 중
             D-)E: 같은 요청의 JSON과 WebP를 비동기 전송
         end
