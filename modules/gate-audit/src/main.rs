@@ -68,7 +68,7 @@ fn serve(
         if let Some(socket) = &client {
             match socket.recv() {
                 Ok(p) if p.msg["type"] == "enqueue" => {
-                    let ack = queue.register(p, config, catalog.snapshot());
+                    let ack = queue.register(p, config, catalog.snapshot(), catalog.version());
                     // Loss of the acknowledgement does not undo registration.
                     if socket.send_msg(&ack).is_err() {
                         eprintln!("gate-audit request={} ack_failed", ack["request_id"]);

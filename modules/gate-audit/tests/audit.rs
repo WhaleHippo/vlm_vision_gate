@@ -500,15 +500,20 @@ fn all_calls_use_snapshot_from_registration_across_memory_disk_and_empty_catalog
     let a = h.enqueue(101);
     let active = h.infer(&a);
     let memory = h.enqueue(102);
+    assert_eq!(a["list_version"], 2);
+    assert_eq!(memory["list_version"], 2);
     assert!(h.spool().is_empty());
     h.apply(json!({"op":"audit_update","audit_id":"door","revision":3,"prompt":changed}));
     h.apply(json!({"op":"audit_reorder","list_version":3,"order":["B","door"]}));
     let disk = h.enqueue(103);
+    assert_eq!(disk["list_version"], 4);
     assert_eq!(h.spool().len(), 1);
     h.apply(json!({"op":"audit_delete","audit_id":"door","revision":4}));
     let list = h.apply(json!({"op":"audit_delete","audit_id":"B","revision":1}));
     assert_eq!(list["audits"], json!([]));
-    assert_eq!(h.register("front", 7, 104)["error"], "no_prompts");
+    let rejected = h.register("front", 7, 104);
+    assert_eq!(rejected["error"], "no_prompts");
+    assert!(rejected.get("list_version").is_none());
     assert!(accept(&h.vlm, QUIET).is_none());
 
     h.finish(active, "door", 3);
@@ -520,7 +525,9 @@ fn all_calls_use_snapshot_from_registration_across_memory_disk_and_empty_catalog
     h.finish(h.infer_for(&disk, 2, changed), "door", 4);
     assert!(accept(&h.vlm, QUIET).is_none());
     h.apply(json!({"op":"audit_add","audit_id":"door","prompt":changed}));
-    h.finish(h.infer_for(&h.enqueue(105), 1, changed), "door", 5);
+    let resumed = h.enqueue(105);
+    assert_eq!(resumed["list_version"], 7);
+    h.finish(h.infer_for(&resumed, 1, changed), "door", 5);
     h.shutdown();
 }
 

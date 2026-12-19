@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `gate-supervisor` | `configure`로 판정 소스 배정, `shutdown`으로 종료 요청 | `ready`와 현재 `list_version`, 종료 시 `stopped`. `cleanup_only` 기동은 이전 대기 파일만 정리하고 버전 없이 준비 통지 |
 | `gate-supervisor` | `audit_command`로 `management_id`와 `audit` 명령 수신 | 같은 `management_id`의 `audit_command_result`로 적용 결과 통지 |
-| `gate-filter` | `enqueue`로 같은 프레임의 원본과 판정용 이미지 수신 | `enqueue_result`로 [등록 성공 또는 거부](../../docs/ipc.md#판정-큐-등록-확인) 통지 |
+| `gate-filter` | `enqueue`로 같은 프레임의 원본과 판정용 이미지 수신 | `enqueue_result`로 [등록 성공 또는 거부](../../docs/ipc.md#판정-큐-등록-확인) 통지. 성공 시 첫 호출의 `request_id`와 해당 프레임에 고정한 목록의 `list_version` 포함 |
 | `gate-vlm-client` | `infer_result`로 모델 답변 문자열 또는 오류 수신 | `infer`로 판정용 이미지 한 장, 등록 시점의 프롬프트 하나와 응답 제한 시간 전달 |
 | `gate-storage` | `store_result`로 저장 성공 또는 실패 수신 | `store`로 검증한 판정과 같은 프레임의 입력 해상도 원본 한 장 전달 |
 
