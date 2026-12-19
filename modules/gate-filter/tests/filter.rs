@@ -61,6 +61,12 @@ impl Harness {
         self.send(self.source, session, id, 8, 4, color);
     }
 
+    fn audit_changed(&self, version: u64) {
+        self.management
+            .send_msg(&json!({"type":"audit_changed", "list_version":version}))
+            .unwrap();
+    }
+
     fn send(&self, source: &str, session: u64, id: u64, w: u32, h: u32, value: u8) {
         let stride = w as usize * 3 + 3;
         let mut msg = image(w, h, stride);
@@ -180,6 +186,41 @@ fn ack_rejection_disconnect_and_session_fencing() {
     let _ = s.send_msg(&success(&p));
     new.send_msg(&success(&new_packet)).unwrap();
     h.frame(9, 2, 100);
+    h.quiet();
+    h.shutdown();
+}
+
+#[test]
+fn audit_changes_recheck_static_frames_and_fence_delayed_acknowledgements() {
+    let mut h = Harness::start("front");
+    h.frame(1, 1, 80);
+    let (s, p) = h.request(1);
+    s.send_msg(&success(&p)).unwrap();
+    h.frame(1, 2, 80);
+    h.quiet();
+
+    h.audit_changed(2);
+    h.frame(1, 3, 0);
+    h.frame(1, 4, 80);
+    let (old, pending) = h.request(4);
+    h.audit_changed(3);
+    h.frame(1, 5, 80);
+    h.quiet();
+    old.send_msg(&success(&pending)).unwrap();
+    let (s, p) = h.request(5);
+    s.send_msg(&response(&p.msg, Some("no_prompts"))).unwrap();
+
+    h.audit_changed(4);
+    h.quiet();
+    h.frame(1, 6, 80);
+    let (s, p) = h.request(6);
+    s.send_msg(&success(&p)).unwrap();
+    h.frame(1, 7, 80);
+    h.quiet();
+    h.audit_changed(3);
+    h.audit_changed(4);
+    h.quiet();
+    h.frame(1, 8, 80);
     h.quiet();
     h.shutdown();
 }
