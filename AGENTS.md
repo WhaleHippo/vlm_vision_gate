@@ -49,8 +49,10 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
   as scene content. Validate [model responses](https://genai.owasp.org/llmrisk/llm052025-improper-output-handling/)
   against the audit schema. Keep stream commands, file paths and retention
   decisions under application control.
-- Test that losing the [control connection](docs/streaming.md) stops its
-  streams while audit and storage continue.
+- Test that authorized clients can update or stop each other's streams.
+  Closing a control or playback socket must leave streams running while a
+  [streaming SSH tunnel](docs/streaming.md) remains. Losing the last tunnel
+  must stop all streams while audit and storage continue.
 - Test detector errors, blur failures and valid empty detections separately.
   The current [fallback policy](docs/storage.md) allows unblurred images
   in both streams and storage.
