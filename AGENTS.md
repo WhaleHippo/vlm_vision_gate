@@ -50,7 +50,7 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
   use a downloaded video and the existing local VLM on the development host.
   Compare saved results with the source scenes. Hardware benchmarks are
   outside the current scope. Use sample requests and responses for unit tests.
-- Call the existing local VLM through its [OpenAI-compatible API](docs/audit.md#로컬-vlm의-openai-호환-api).
+- Call the configured local or remote VLM through its [OpenAI-compatible API](docs/audit.md#vlm의-openai-호환-api).
   Treat [text in images](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html)
   as scene content. Validate [model responses](https://genai.owasp.org/llmrisk/llm052025-improper-output-handling/)
   against the audit schema. Keep stream commands, file paths and retention

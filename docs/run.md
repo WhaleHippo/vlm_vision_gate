@@ -1,6 +1,6 @@
 # Linux에서 빌드와 실행
 
-이 구성은 CPU에서 실행한다. VLM과 SSH 서버는 호스트에 이미 있어야 한다. [장치 BSP](d315aop.md#기준-장치와-bsp)의 드라이버나 Jetson 전용 라이브러리를 이미지에 설치하지 않는다.
+이 구성은 CPU에서 실행한다. SSH 서버는 호스트에 준비한다. VLM은 로컬 또는 다른 호스트에서 실행 중인 서버를 사용한다. [장치 BSP](d315aop.md#기준-장치와-bsp)의 드라이버나 Jetson 전용 라이브러리를 이미지에 설치하지 않는다.
 
 ## 이미지
 
@@ -22,9 +22,13 @@ cargo test --workspace --release --locked
 1. 호스트 전용 디렉터리에 [sources.yaml](../deploy/sources.yaml), [audit.yaml](../deploy/audit.yaml), [mediamtx.yml](../deploy/mediamtx.yml)을 복사한다. 문 개폐 프롬프트는 시험 예시다. [운영 기준](decisions.md#보류한-질문)은 운영자가 작성한다. 기록 만료 기준은 [storage.yaml](storage.md#보관-기간-설정안)로 바꾼다.
 2. [OpenCV Zoo의 CPU용 YuNet 모델](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)에서 `face_detection_yunet_2023mar.onnx`를 같은 디렉터리의 `yunet.onnx`로 준비한다. 예시 SHA-256은 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`다. 모델과 해당 고지문은 배포 환경에서 관리한다. **얼굴이 없거나 검출·블러에 실패하면 블러 전 영상과 사진을 사용한다.**
 3. 입력 ID는 영숫자, 밑줄, 하이픈으로 1~64바이트다. [카메라와 비디오 설정 예시](streaming.md#카메라와-비디오-설정-예시)에 맞춰 sources.yaml을 작성하고 같은 이름을 mediamtx.yml의 paths에 등록한다. 카메라는 V4L2(RGB3, MJPG, YUYV), 파일은 H.264 AVC1 MP4, 네트워크는 H.264 RTSP over TCP를 사용한다. V4L2 장치만 필요한 경우 `--device=/dev/video0`처럼 지정한다. 단일 원본 RGB 버퍼 상한은 64 MiB다. 녹화가 끝나면 자동으로 다시 열지 않는다.
-4. 기존 로컬 서버의 HTTP 주소(루프백 또는 호스트 자신의 IP), 실제 이미지 지원 모델 ID, 필요시 API 키를 지정한다. [두 API와 이미지 형식](d315aop.md#vlm-호출-방식-선택)을 확인한다. 호스트 내부망 IP와 방화벽에서만 결과 포트를 허용한다. 결과 포트는 인증 없이 사진과 판정을 전송한다. `GATE_RESULT_ADDR`를 생략하면 결과 TCP 수신을 시작하지 않는다.
+4. `VLM_BASE_URL`에 [로컬 또는 외부 서버의 HTTP 주소](d315aop.md#vlm-접속-주소와-모델-id)를 지정한다. `VLM_MODEL_ID`에는 이미지 입력을 지원하는 모델 ID를, 인증이 필요하면 `VLM_API_KEY`에는 키를 지정한다. [두 API와 이미지 형식](d315aop.md#vlm-호출-방식-선택)을 확인한다. 호스트 내부망 IP와 방화벽에서만 결과 포트를 허용한다. 결과 포트는 인증 없이 사진과 판정을 전송한다. `GATE_RESULT_ADDR`를 생략하면 결과 TCP 수신을 시작하지 않는다.
 5. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`를 기동 시 환경변수로 전달한다. 감독자가 MediaMTX에 게시 전용 사용자를 추가한다. 사용자 이름에 `any`와 콜론을 사용하지 않는다. 인증값을 YAML이나 이미지에 넣지 않는다. 제어와 재생은 루프백만 허용하며 재생에는 인증이 필요 없다.
 6. `STATE`는 판정 기록 및 임시 큐와 별도로 관리할 쓰기 가능 디렉터리다. 호스트에서 UID 1000 소유, 권한 0700으로 준비한다. [현재 프롬프트 목록](audit.md#프롬프트-목록과-영구-저장)이 본문과 함께 저장되므로 접근을 제한한다. 원자적 파일 교체를 위해 디렉터리 전체를 마운트한다. 마운트를 생략하면 같은 컨테이너에서 수정할 수 있지만 컨테이너를 삭제할 때 목록도 사라진다.
+
+**다른 호스트로 HTTP 요청을 보내면 블러 전 판정용 이미지와 프롬프트, 설정한 경우 API 키까지 평문으로 전송된다.** 서버와 전송 경로를 신뢰할 수 있을 때만 외부 주소를 사용한다. 시험에는 공개 영상과 모의 인증값을 사용한다.
+
+예를 들어 호스트 네트워크를 공유할 때 로컬 서버는 `http://127.0.0.1:8000/v1`, 다른 호스트는 `http://192.168.10.30:8000` 또는 `http://vlm.example.org:8000/v1`로 지정한다. HTTPS와 `/api/v1` 같은 경로 접두사는 지원하지 않는다. 각 판정은 선택한 서버와 API 경로에 한 번만 요청한다. 리다이렉트를 따르거나 실패한 요청을 재시도하지 않는다.
 
 아래 예시에서 `CONFIG`, `INPUT`, `STATE`, `RECORDS`는 호스트의 절대 경로이고 `INPUT/clip.mp4`는 읽기 전용이다. `RECORDS`는 SSD/HDD 전용 저장 디렉터리다. `/run/vision-tunnel`은 등록 명령이 사용할 호스트 디렉터리다. 기본 실행 계정은 UID와 GID 1000이다. 기동 전에 이 계정에 설정·모델·입력의 읽기 권한과 기록·터널 디렉터리의 쓰기 권한을 부여한다. 장치가 별도 그룹에 속하면 Docker의 `--group-add`로 해당 GID를 추가한다.
 
@@ -84,7 +88,7 @@ Match User operator
 
 호스트에서 직접 제어할 때는 `127.0.0.1:8555`에 TCP로 연결한다. [명령 예시](streaming.md#제어-메시지-예시)대로 한 줄씩 보내고 응답을 읽는다. 터널이 없으면 제어 연결을 하나 이상 열어 두어야 한다. 시작에 성공하면 `rtsp://127.0.0.1:8554/clip`을 TCP로 재생한다. [결과 수신](storage.md#연결과-전송-형식-제안)은 별도 포트에서 연결 이후 새로 저장된 건만 받는다.
 
-### 실행 중 판정 기준 확인
+### 실행 중 판정 기준 확인과 큐 제어
 
 [판정 관리 명령](streaming.md#판정-관리-명령)은 송출과 같은 제어 연결에서 사용한다. 다음 예시는 호스트에서 목록만 조회한다. SSH 터널 없이 이 연결이 마지막 제어 연결인 상태에서 닫히면 기존 자동 종료 규칙에 따라 송출도 중지된다.
 
@@ -99,6 +103,8 @@ with socket.create_connection(("127.0.0.1", 8555), timeout=8) as client:
 ```
 
 `audit_disabled`가 나오면 기동 설정의 `AUDIT_SOURCE_ID`를 확인한다. `audits`가 빈 배열이면 `audit_add`로 첫 기준을 추가할 수 있다. 변경 직후에도 이미 등록된 건은 이전 목록으로 처리한다. 이를 폐기하려는 경우에만 `audit_queue_clear`를 보낸다.
+
+같은 포트에 `{"op":"audit_pause"}`를 보내면 새 프레임 등록만 중단한다. 대기 건이 모두 처리되거나 입력이 재연결돼도 일시정지를 유지한다. `{"op":"audit_resume"}`을 보내면 이후 선별된 프레임부터 등록한다. 현재 구현에서는 `gate-audit`나 컨테이너 재기동 시 등록을 허용한다.
 
 ## 호스트 통합 시험
 
@@ -121,11 +127,16 @@ python3 tests/integration.py "$work/people.mp4" --yunet "$work/yunet.onnx"
 docker buildx build --platform linux/amd64 --load -t vision-gate:amd64 .
 python3 -B tests/container.py vision-gate:amd64 "$work/people.mp4" "$work/yunet.onnx"
 python3 -B tests/audit_management.py vision-gate:amd64 "$work/people.mp4" "$work/yunet.onnx"
+python3 -B tests/remote_http.py vision-gate:amd64 "$work/people.mp4" "$work/yunet.onnx"
 ```
 
 [판정 관리 시험](../tests/audit_management.py)은 모의 HTTP 응답을 지연한 상태에서 두 제어 클라이언트의 동시 수정 및 순서 변경 충돌, 큐 비우기, RTSP 재생, 같은 프레임의 순차 호출과 결과 수신을 확인한다. 컨테이너를 새로 만들어 빈 목록과 삭제한 ID의 개정 이력을 복원하고 읽기 전용 상태 마운트에서 수정이 거부되는지 확인한다.
 
-실제 VLM은 [로컬 서버 환경변수](d315aop.md#vlm-접속-주소와-모델-id)를 설정한 뒤 짧은 영상과 장면에 맞는 YAML을 사용한다. 서버와 모델은 이미지 입력과 [JSON 스키마를 지정한 구조화 출력](audit.md#로컬-vlm의-openai-호환-api)을 지원해야 한다. 아래 명령은 송출 없이 판정하며 `--keep`에는 새 경로를 지정한다. 등록과 응답의 순서, 요청별 식별자·판정·근거와 무손실 WebP 해상도를 검사한다. **임시 시험 경로에 원본 사진이 남을 수 있다.** 장면과 저장 결과를 대조한 뒤 시험 자료를 관리한다.
+일시정지·재개 시험에서는 같은 공개 영상을 RTSP로 다시 받아 입력을 끊었다가 연결한다. 일시정지 중 메모리·파일 대기 건의 처리와 신규 등록 차단, 다른 연결에서의 재개, 프롬프트 변경과 결과 순서를 대조한다.
+
+[외부 HTTP 시험](../tests/remote_http.py)은 Docker 내부 네트워크에서 별도 IP와 DNS 이름으로 두 API를 호출한다. 시험용 HTTP 서버와 RTSP 재생 클라이언트는 빌드 이미지 `rust:1.95.0-bookworm`의 Python 3를 사용한다. DNS 조회 실패, 연결 거부, 리다이렉트, 인증 실패, 시간 초과 후에도 재시도 없이 다음 판정과 송출이 계속되는지 확인한다. 요청 수와 내용, 인증 헤더, 저장된 파일 쌍을 대조한다.
+
+[실제 로컬 VLM 시험](d315aop.md#동영상으로-판정-기능-확인)은 [로컬 서버 환경변수](d315aop.md#vlm-접속-주소와-모델-id)를 설정한 뒤 짧은 영상과 장면에 맞는 YAML을 사용한다. 서버와 모델은 이미지 입력과 [JSON 스키마를 지정한 구조화 출력](audit.md#vlm의-openai-호환-api)을 지원해야 한다. 아래 명령은 송출 없이 판정하며 `--keep`에는 새 경로를 지정한다. 등록과 응답의 순서, 요청별 식별자·판정·근거와 무손실 WebP 해상도를 검사한다. **임시 시험 경로에 원본 사진이 남을 수 있다.** 장면과 저장 결과를 대조한 뒤 시험 자료를 관리한다.
 
 ```sh
 python3 tests/integration.py "$INPUT/clip.mp4" --stage live \

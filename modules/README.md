@@ -18,15 +18,15 @@
 | [`gate-stream`](gate-stream/SPEC.md) | 활성 송출 채널별 1개 | 요청한 해상도·비트레이트와 FPS 상한을 적용한다. 입력이 느리면 프레임을 복제하지 않는다. [송출 속도](../docs/streaming.md#송출-속도와-얼굴-검출)에 따라 10 FPS 이하는 매 프레임, 초과하면 초당 10회 검출을 요청하고 유효한 좌표로 블러를 적용한다. 송출 영상을 [H.264로 인코딩해 MediaMTX에 게시한다](../docs/streaming.md#mediamtx-게시와-장치-측-설정). |
 | [`gate-yunet`](gate-yunet/SPEC.md) | 장치에서 공유 | CPU에서만 얼굴을 검출한다. 중계용과 저장용 요청을 별도 큐와 작업 스레드로 처리하고 요청 이미지 기준 좌표·미검출·오류를 반환한다. |
 | [`gate-filter`](gate-filter/SPEC.md) | 판정 소스 전용 1개 | 입력 종류와 관계없이 후보마다 [품질과 유사도](../docs/preprocessing.md)를 검사한다. 통과한 프레임의 원본과 판정용 이미지(긴 변 최대 960px)를 `gate-audit`에 보낸다. 현 세션과 목록 버전에서 등록에 성공해야 비교 기준을 갱신한다. 목록 변경 시 기준을 비우고 이전 버전으로 등록된 건의 지연 응답은 기준에서 제외한다. |
-| [`gate-audit`](gate-audit/SPEC.md) | 판정 소스 전용 1개 | [프롬프트 목록](../docs/audit.md#프롬프트-목록과-영구-저장)의 조회·변경·저장, 프레임 등록과 대기 큐 비우기를 담당한다. [등록 결과](../docs/ipc.md#판정-큐-등록-확인)를 알리고 프레임마다 등록 당시의 프롬프트를 순서대로 하나씩 적용한다. [유효한 판정](../docs/audit.md#판정-응답-규격)마다 원본과 결과를 `gate-storage`로 넘긴다. 호출 실패는 로그만 남긴다. |
-| [`gate-vlm-client`](gate-vlm-client/SPEC.md) | 장치에서 공유 | 기존 로컬 VLM의 [OpenAI 호환 API](../docs/audit.md#로컬-vlm의-openai-호환-api)를 호출한다. [서버 주소와 모델 ID](../docs/d315aop.md#vlm-접속-주소와-모델-id), [호출 방식](../docs/d315aop.md#vlm-호출-방식-선택)을 환경변수로 지정한다. 기본값은 Chat Completions이며 Responses도 지원한다. [`VLM_API_KEY`](../docs/d315aop.md#vlm-api-인증)가 있으면 Bearer 인증을 사용한다. 판정용 이미지 한 장을 [선택한 형식](../docs/d315aop.md#vlm-전송용-이미지-형식)으로 인코딩해 Base64 데이터 URL로 만들고 해당 프롬프트 하나와 함께 요청당 한 번만 보낸다. 판정 내용이나 오류를 내부 요청 ID와 함께 돌려준다. |
+| [`gate-audit`](gate-audit/SPEC.md) | 판정 소스 전용 1개 | [프롬프트 목록](../docs/audit.md#프롬프트-목록과-영구-저장)의 조회·변경·저장, 프레임 등록과 등록 일시정지·재개, 대기 큐 비우기를 담당한다. [등록 결과](../docs/ipc.md#판정-큐-등록-확인)를 알리고 프레임마다 등록 당시의 프롬프트를 순서대로 하나씩 적용한다. [유효한 판정](../docs/audit.md#판정-응답-규격)마다 원본과 결과를 `gate-storage`로 넘긴다. 호출 실패는 로그만 남긴다. |
+| [`gate-vlm-client`](gate-vlm-client/SPEC.md) | 장치에서 공유 | 지정된 로컬·외부 VLM 서버의 [OpenAI 호환 API](../docs/audit.md#vlm의-openai-호환-api)를 호출한다. [서버 주소와 모델 ID](../docs/d315aop.md#vlm-접속-주소와-모델-id), [호출 방식](../docs/d315aop.md#vlm-호출-방식-선택)을 환경변수로 지정한다. 기본값은 Chat Completions이며 Responses도 지원한다. [`VLM_API_KEY`](../docs/d315aop.md#vlm-api-인증)가 있으면 Bearer 인증을 사용한다. 판정용 이미지 한 장을 [선택한 형식](../docs/d315aop.md#vlm-전송용-이미지-형식)으로 인코딩해 Base64 데이터 URL로 만들고 해당 프롬프트 하나와 함께 요청당 한 번만 보낸다. 판정 내용이나 오류를 내부 요청 ID와 함께 돌려준다. |
 | [`gate-storage`](gate-storage/SPEC.md) | 저장소당 1개 | 사진마다 YuNet을 다시 호출한다. [얼굴 처리 결과](../docs/storage.md#사진마다-얼굴-처리)에 따라 선택한 입력 해상도 사진을 무손실 WebP로 인코딩한다. 유효한 판정의 요청 ID별로 [`image.webp`와 `result.json`](../docs/storage.md#저장-단위)을 저장하고 기본 7일 뒤 함께 삭제한다. [TCP 수신자](../docs/storage.md#tcp-판정-결과-수신)에게 연결 후 새로 저장된 두 파일을 함께 보낸다. |
 
-`gate-audit`는 [판정 전 대기 프레임](../docs/audit.md#판정-큐-용량과-임시-저장)을 메모리와 컨테이너 내부 임시 파일에 나눠 관리한다. 각 프레임의 원본과 판정용 이미지는 한 쌍만 보유하고, 호출마다 고유한 요청 ID를 부여한다. 포화 시 새 등록만 거부한다. `audit_queue_clear`를 적용하면 아직 꺼내지 않은 프레임만 폐기한다. 처리 중인 프레임은 남은 프롬프트까지 마친다.
+`gate-audit`는 [판정 전 대기 프레임](../docs/audit.md#판정-큐-용량과-임시-저장)을 메모리와 컨테이너 내부 임시 파일에 나눠 관리한다. 각 프레임의 원본과 판정용 이미지는 한 쌍만 보유하고, 호출마다 고유한 요청 ID를 부여한다. 포화 또는 `audit_pause` 적용 시 새 등록만 거부한다. `audit_resume` 이후 선별된 프레임은 기존 대기 건 뒤에 등록한다. `audit_queue_clear`를 적용하면 아직 꺼내지 않은 프레임만 폐기한다. 처리 중인 프레임은 남은 프롬프트까지 마친다.
 
 `gate-storage`는 [내부망 주소](../docs/d315aop.md#호스트와-컨테이너의-경계)에서 결과 수신자의 TCP 연결을 별도 인증 없이 받는다. 전송 대기열은 파일 저장·만료 정리와 독립적으로 관리한다. 포트를 열지 못하거나 수신자가 끊겨도 파일 보관은 계속한다. 별도의 결과 가공 노드는 포크에서 필요에 따라 추가한다.
 
-MediaMTX는 외부 배포 바이너리로 포함한다. 채널마다 `gate-stream`이 게시한 H.264 영상 하나를 [같은 경로의 시청자](../docs/streaming.md#같은-채널의-동시-시청)에게 전달한다. 시청자가 추가로 접속해도 `gate-stream`을 더 실행하지 않는다. SSH 서버와 이미 실행 중인 로컬 VLM은 D315AOP 호스트에서 별도로 관리한다.
+MediaMTX는 외부 배포 바이너리로 포함한다. 채널마다 `gate-stream`이 게시한 H.264 영상 하나를 [같은 경로의 시청자](../docs/streaming.md#같은-채널의-동시-시청)에게 전달한다. 시청자가 추가로 접속해도 `gate-stream`을 더 실행하지 않는다. SSH 서버는 D315AOP 호스트에서, VLM은 해당 호스트나 별도 서버에서 관리한다.
 
 ## 시작과 종료
 

@@ -13,7 +13,7 @@
 | 기동 환경 | [등록 입력 목록](../../docs/streaming.md#카메라와-비디오-설정-예시), [판정 소스 지정](../../docs/d315aop.md#판정-소스-지정), 종료 신호 | 구성 오류 및 프로세스 상태 로그 |
 | 자체 작업 노드 | `ready`, `stopped`, 오류 | `configure`로 역할과 배정 전달, `shutdown`으로 종료 요청 |
 | `gate-control` | `control_open`, `control_close`, `command` | 해당 연결과 명령에 대응하는 `command_result` |
-| `gate-audit` | `ready`의 복원된 목록 버전, `audit_command_result` | `audit_command`로 프롬프트 관리·판정 대기 큐 비우기 요청 전달 |
+| `gate-audit` | `ready`의 복원된 목록 버전, `audit_command_result` | `audit_command`로 프롬프트 관리, 판정 큐 등록 일시정지·재개, 대기 큐 비우기 요청 전달 |
 | `gate-filter` | `ready` | `audit_changed`로 변경된 `list_version` 통지 |
 | `gate-ingest` | `input_state`로 입력 상태 확인 | `subscribe`, `unsubscribe`로 송출과 판정 구독을 독립적으로 관리 |
 | `gate-stream` | `stream_state`로 채널별 게시·설정 적용 결과 확인 | 유효한 요청의 채널과 송출 설정, YuNet 종료 시 `detector_reset`, 중지 시 종료 요청 |
@@ -40,7 +40,8 @@
 
 1. [제어 노드](../gate-control/SPEC.md)의 `command.audit`는 채널별 송출 큐와 독립된 FIFO에서 처리한다. 전달 후 확인 중인 한 건까지 최대 128건, 제어 IPC 요청을 다시 직렬화한 JSON의 합계 1 MiB로 제한한다. 한도를 넘는 새 요청에만 `busy`를 반환한다.
 2. 제어 연결과 별개로 고유한 `management_id`를 부여한다. `gate-audit`에 한 번에 한 건만 보내고, 그 ID의 적용 결과를 확인한 뒤에만 다음 명령을 보낸다. `gate-control` 프로세스와 연결 ID, 명령 ID를 대조해 해당 요청자에게만 공개 필드를 전달한다. 프롬프트 본문은 응답과 로그에 남기지 않는다.
-3. 목록 변경 성공으로 버전이 바뀌면 `gate-filter`에 알린다. 요청자가 이미 연결을 닫았거나 응답 기한이 지났어도 통지한다. 단순 조회, 큐 비우기, 거부된 명령으로 비교 기준을 바꾸지 않는다. 저장 직후 응답이 유실된 경우에도 재기동한 `gate-audit`의 `ready`에서 복원된 버전을 대조해 변경을 알린다.
+3. 목록 변경 성공으로 버전이 바뀌면 `gate-filter`에 알린다. 요청자가 이미 연결을 닫았거나 응답 기한이 지났어도 통지한다. 단순 조회, 등록 일시정지·재개, 큐 비우기, 거부된 명령으로 비교 기준을 바꾸지 않는다. 저장 직후 응답이 유실된 경우에도 재기동한 `gate-audit`의 `ready`에서 복원된 버전을 대조해 변경을 알린다.
+4. `audit_pause`와 `audit_resume`은 판정 구독을 유지한 채 전달한다. 성공 응답의 `paused`가 각각 `true`, `false`인지 확인한 뒤 요청자에게 반환한다. 제어 연결이 닫혀도 등록 상태를 변경하지 않는다.
 
 ## 실패와 복구
 
