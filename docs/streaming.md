@@ -127,6 +127,8 @@ OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로
 
 외부 프로그램은 위 예시의 `127.0.0.1:18555`에 TCP 연결을 열고 첫 메시지부터 제어 명령을 보낸다. 요청과 응답은 각각 줄바꿈(LF)으로 끝나는 UTF-8 JSON 객체 한 개다. 각 연결에서는 앞 요청의 응답을 받은 뒤 다음 명령을 보낸다.
 
+아래 표는 송출 명령용이다. 동일한 포트의 [판정 관리 명령](#판정-관리-명령)은 별도의 필드를 사용한다.
+
 | 필드 | `start`에서 생략할 때 | 검증과 적용 |
 | --- | --- | --- |
 | `op` | 필수 | `start`, `update`, `stop` 중 하나를 지정한다. |
@@ -174,6 +176,51 @@ OpenSSH의 [`-L`](https://man.openbsd.org/ssh.1#L)은 외부 프로그램이 로
 ```json
 {"ok":true,"source_id":"front","state":"stopped"}
 ```
+
+## 판정 관리 명령
+
+`127.0.0.1:8555`에서 송출과 판정을 함께 제어한다. 외부에서는 위 SSH 포워딩을 사용한다. **이 포트에 연결할 수 있는 모든 프로그램이 프롬프트를 변경하고 대기 건을 폐기할 수 있다.** 별도 인증은 없으므로 포워딩 권한을 제한한다. 관리 연결도 [송출 자동 종료](#송출-자동-종료) 기준에 포함된다.
+
+`AUDIT_SOURCE_ID`로 지정한 한 소스에 적용하며 요청에 `source_id`를 넣지 않는다. LF를 포함한 한 줄은 최대 48 KiB다. UTF-8 JSON의 중복 키, 알 수 없는 필드, 누락된 필수 필드는 거부한다. 길이 초과 시 해당 연결을 닫는다.
+
+| 명령 | `op` 외 필수 필드 | 동작 |
+|---|---|---|
+| `audit_list` | 없음 | 목록 버전과 실행 순서대로 ID·개정 번호를 조회한다. |
+| `audit_add` | `audit_id`, `prompt` | 끝에 추가한다. 첫 개정은 1이며 삭제한 ID를 다시 쓰면 이전 번호보다 커진다. |
+| `audit_update` | `audit_id`, `revision`, `prompt` | 현재 개정과 일치하면 본문을 교체하고 개정 번호를 올린다. |
+| `audit_delete` | `audit_id`, `revision` | 현재 개정과 일치하면 목록에서 제거한다. 등록된 프레임은 기존 목록으로 처리한다. |
+| `audit_reorder` | `list_version`, `order` | 현재 버전과 일치하고 모든 ID가 정확히 한 번씩 들어 있는 배열을 새 실행 순서로 사용한다. |
+| `audit_queue_clear` | 없음 | 처리 중인 프레임과 이후 등록할 프레임은 유지하고 [판정 대기 건](audit.md#판정-큐와-순차-처리)만 제거한다. |
+
+`audit_id`는 UTF-8 기준 최대 64바이트, 새 `prompt`는 JSON 문자열로 직렬화한 따옴표와 이스케이프까지 최대 16 KiB다. 둘 다 공백만 넣을 수 없다. 버전과 개정은 음이 아닌 정수다. [판정 응답 규격](audit.md#판정-응답-규격)에 맞춰 검사 기준을 작성한다.
+
+아래 요청은 초기 목록 버전 1에 `door_closed`만 있을 때 순서대로 보낼 수 있다. 매번 응답을 읽고 실제 반환된 버전과 개정 번호를 다음 요청에 사용한다.
+
+```jsonl
+{"op":"audit_list"}
+{"op":"audit_add","audit_id":"path","prompt":"통로가 비어 있으면 pass, 막혀 있으면 fail, 판단하기 어려우면 unknown으로 판정하고 verdict와 reason을 JSON으로 반환하세요."}
+{"op":"audit_reorder","list_version":2,"order":["path","door_closed"]}
+{"op":"audit_update","audit_id":"path","revision":1,"prompt":"중앙 통로가 비어 있으면 pass, 막혀 있으면 fail, 불확실하면 unknown으로 판정하고 verdict와 reason을 JSON으로 반환하세요."}
+{"op":"audit_delete","audit_id":"path","revision":2}
+```
+
+조회와 목록 변경은 동일한 형식으로 응답한다. 예를 들어 위 순서 변경의 성공 응답에는 다음과 같이 ID와 개정 번호만 나타난다. 프롬프트 본문은 반환하지 않는다.
+
+```json
+{"ok":true,"list_version":3,"audits":[{"audit_id":"path","revision":1},{"audit_id":"door_closed","revision":1}]}
+```
+
+대기 프레임을 폐기하려면 별도로 `{"op":"audit_queue_clear"}`를 보낸다. 대기 프레임이 두 개라면 `{"ok":true,"cleared_frames":2}`를 받는다. 빈 큐도 0건으로 성공한다. 임시 파일 삭제에 실패하면 `spool_cleanup_failed`와 큐에서 실제로 제거한 수를 반환한다. 사진과 저장된 판정 기록, 프롬프트와 목록 버전은 유지한다.
+
+| 오류 예시 | 대응 |
+|---|---|
+| `revision_conflict`, `list_version_conflict`, `audit_exists`, `audit_not_found`, `invalid_order` | `audit_list`로 최신 상태를 읽은 뒤 의도한 변경을 확인한다. |
+| `audit_limit`, `invalid_prompt`, `prompt_too_long` | [목록과 본문 한도](audit.md#프롬프트-목록과-영구-저장)를 확인한다. |
+| `audit_disabled`, `audit_unavailable` | 기동 시 지정한 판정 소스와 판정 노드의 준비 상태를 확인한다. |
+| `state_write_failed` | 상태 마운트의 권한과 남은 공간을 확인한다. 기존 목록은 유지된다. |
+| `busy`, `audit_timeout` | 요청이 몰리거나 적용 결과를 제때 확인하지 못했다. 시간 초과 후에 변경이 확정될 수도 있다. |
+
+연결이 끊기거나 응답이 늦을 때 관리 명령을 자동 재전송하지 않는다. 특히 큐 비우기를 다시 보내면 첫 요청 이후에 등록된 프레임까지 폐기할 수 있다.
 
 ## 연결 수명과 예외 처리
 

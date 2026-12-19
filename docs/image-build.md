@@ -93,7 +93,7 @@ done
 `gate-supervisor`는 자신과 같은 디렉터리에서 다른 노드를 찾고 `PATH`에서 `mediamtx`를 찾는다. 실행 계정이 소켓과 임시 파일을 쓸 수 있도록 빈 디렉터리도 준비한다. 다른 PC에서 패키징한다면 `$ctx`에 있는 `bin/`과 `licenses/`를 새 전용 디렉터리에 복사하고 그 경로를 `ctx`로 지정한다.
 
 ```bash
-install -d -m 0700 "$ctx/run/vision-gate" "$ctx/spool/audit"
+install -d -m 0700 "$ctx/run/vision-gate" "$ctx/spool/audit" "$ctx/state/config"
 install -d -m 0755 "$ctx/run/vision-tunnel"
 image=vision-gate:arm64-local
 docker buildx build --platform linux/arm64 --load -t "$image" -f - "$ctx" <<'DOCKERFILE'
@@ -102,6 +102,7 @@ COPY bin/ /bin/
 COPY licenses/ /licenses/
 COPY --chown=1000:1000 run/ /run/
 COPY --chown=1000:1000 spool/ /var/spool/vision-gate/
+COPY --chown=1000:1000 state/ /var/lib/vision-gate/
 USER 1000:1000
 ENV PATH=/bin GATE_CONTAINER=1
 ENTRYPOINT ["/bin/gate-supervisor"]
@@ -110,7 +111,7 @@ DOCKERFILE
 
 `-f -`로 빌드 명령을 표준 입력에서 읽으므로 저장소에 Dockerfile을 추가할 필요가 없다. `$ctx`만 Docker에 전달한다. 소스, 키 파일, 설정 YAML과 모델은 이 디렉터리에 넣지 않는다.
 
-실행 계정을 변경하려면 `USER`와 두 `COPY --chown`의 UID·GID를 함께 바꾼다. 호스트의 결과 저장 디렉터리와 터널 소켓 디렉터리에도 해당 계정의 쓰기 권한이 필요하다. `GATE_CONTAINER=1`은 마운트 검사를 위해 유지한다.
+실행 계정을 변경하려면 `USER`와 세 `COPY --chown`의 UID·GID를 함께 바꾼다. 호스트의 결과 저장·프롬프트 목록·터널 소켓 디렉터리에도 해당 계정의 쓰기 권한이 필요하다. `GATE_CONTAINER=1`은 마운트 검사를 위해 유지한다.
 
 ## 이미지 확인과 전달
 
@@ -130,6 +131,6 @@ printf '전송할 파일 위치 %s\n' "$out"
 sha256sum -c vision-gate.tar.sha256 && docker image load --input vision-gate.tar
 ```
 
-[실행 예시](run.md#설정과-마운트)의 마지막 이미지 이름을 불러온 태그에 맞춘다. 수동 패키징 예시의 태그는 `vision-gate:arm64-local`이다. 결과 저장소는 `/var/lib/vision-gate/audit`에 마운트하고 [판정 대기 파일](storage.md#판정-대기용-임시-파일)이 있는 `/var/spool/vision-gate/audit`에는 볼륨이나 호스트 경로를 연결하지 않는다.
+[실행 예시](run.md#설정과-마운트)의 마지막 이미지 이름을 불러온 태그에 맞춘다. 수동 패키징 예시의 태그는 `vision-gate:arm64-local`이다. 프롬프트 목록은 `/var/lib/vision-gate/config`에, 결과 저장소는 `/var/lib/vision-gate/audit`에 마운트하고 [판정 대기 파일](storage.md#판정-대기용-임시-파일)이 있는 `/var/spool/vision-gate/audit`에는 볼륨이나 호스트 경로를 연결하지 않는다.
 
 장치 사용자는 [BSP와 카메라 권한](d315aop.md#기준-장치와-bsp)을 확인하고 실제 입력과 송출을 검증한다. CUDA, TensorRT 또는 전용 코덱을 추가하면 대상 BSP의 헤더, 링커, sysroot와 실행 라이브러리를 다시 검토한다. 동적 링크가 필요하면 `scratch` 이미지에 필요한 로더와 라이브러리를 포함하거나 호환되는 실행 이미지를 선택한다.

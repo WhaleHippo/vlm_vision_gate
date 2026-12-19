@@ -169,8 +169,8 @@ sequenceDiagram
             F->>A: enqueue · 원본과 판정용 이미지
             alt FIFO 등록 성공
                 A->>A: 이미지 한 쌍과 현재 프롬프트 목록을 함께 등록
-                A-->>F: enqueue_result · 등록 확인
-                F->>F: 세션과 목록 버전이 그대로면 비교 기준 갱신
+                A-->>F: enqueue_result · 등록 ID와 적용한 목록 버전
+                F->>F: 현재 세션이고 등록 버전이 최신이면 비교 기준 갱신
             else 빈 목록, 큐 포화 또는 임시 기록 실패
                 A-->>F: enqueue_result · 등록 거부
                 F->>F: 기존 기준 유지
