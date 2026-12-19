@@ -127,12 +127,14 @@ def exercise(cid, server, work, ports, observed):
 def exercise_pause(cid, server, work, ports):
     control, rtsp, result = ports
     observed = []
+    allow_frame = threading.Semaphore(0)
 
     def observe(prompt, image):
         observed.append((prompt, hashlib.sha256(image).digest()))
-        # Model already blocks the first call. Hold the first resumed frame too.
-        if len(observed) == 7:
-            assert server.release.wait(15)
+        # Model blocks the first call. Hold each of the next two resumed
+        # frames at prompt A until the test releases that frame.
+        if len(observed) in (7, 9):
+            assert allow_frame.acquire(timeout=15)
 
     def registrations():
         return re.findall(r'gate-audit source="clip" session="(\d+)" frame=(\d+) '
@@ -178,22 +180,24 @@ def exercise_pause(cid, server, work, ports):
         docker("cp", f"{cid}:{SPOOL}", str(work / "drained"))
         assert not any((work / "drained").iterdir())
 
-        # Resume with one job still waiting. Only the newly admitted job
-        # should use the prompt revision committed during the second pause.
-        server.release.clear()
+        # Fill both waiting slots before pausing, then drain exactly one
+        # frame while paused to leave one waiting job and one free slot.
         admission(b, False)
-        wait(lambda: len(registrations()) == 5)
+        wait(lambda: len(registrations()) == 6)
         admission(a, True)
         change = issue(b, "audit_update", audit_id="A", revision=1, prompt="updated A")
         assert change["list_version"] == 3
         wait_skipped(cid)
-        assert len(registrations()) == 5 and server.calls == 7
+        assert len(registrations()) == 6 and server.calls == 7
+        allow_frame.release()
+        wait(lambda: server.calls == 9)
+        # Only the new job admitted after resume should use the updated prompt.
         admission(b, False)
-        wait(lambda: len(registrations()) == 6)
+        wait(lambda: len(registrations()) == 7)
         admission(a, True)
-        assert server.calls == 7
-        server.release.set()
-        records.extend(read_pair(reader, work / "records") for _ in range(6))
+        assert server.calls == 9
+        allow_frame.release()
+        records.extend(read_pair(reader, work / "records") for _ in range(8))
         assert command(a, "stop")["ok"]
 
         # Restart the upstream publisher without restarting gate-audit.
@@ -205,7 +209,7 @@ def exercise_pause(cid, server, work, ports):
         assert command(b, "stop", "feed")["ok"]
     docker("stop", "-t", "15", cid)
     accepted = registrations()
-    assert len(accepted) == 6 and server.calls == 12 and not server.overlap
+    assert len(accepted) == 7 and server.calls == 14 and not server.overlap
     logs = docker("logs", cid)
     skipped = re.findall(r'gate-audit source="clip" session="(\d+)" frame=(\d+) '
                          r'request=null audit_paused', logs)
@@ -214,10 +218,10 @@ def exercise_pause(cid, server, work, ports):
     assert set(skipped).isdisjoint((session, frame) for session, frame, _ in accepted)
     frames = [int(frame) for _, frame, _ in accepted]
     assert frames == sorted(set(frames))
-    assert len({digest for _, digest in observed}) == 6
-    assert [prompt for prompt, _ in observed] == ["check A", "check B"] * 5 + ["updated A", "check B"]
+    assert len({digest for _, digest in observed}) == 7
+    assert [prompt for prompt, _ in observed] == ["check A", "check B"] * 6 + ["updated A", "check B"]
     assert all(prompt not in logs for prompt, _ in observed)
-    assert len(list((work / "records").rglob("result.json"))) == 12
+    assert len(list((work / "records").rglob("result.json"))) == 14
     for i, (session, frame, request) in enumerate(accepted):
         assert observed[2 * i][1] == observed[2 * i + 1][1]
         for j, key in enumerate(("A", "B")):
@@ -225,7 +229,7 @@ def exercise_pause(cid, server, work, ports):
             assert record["reason"] == f"sample-{2 * i + j + 1}"
             assert record["session_id"] == session and record["frame_id"] == int(frame)
             assert record["audit_id"] == key
-            assert record["revision"] == (2 if i == 5 and j == 0 else 1)
+            assert record["revision"] == (2 if i == 6 and j == 0 else 1)
             assert record["request_id"] == (request if j == 0 else request + "-2")
 
 

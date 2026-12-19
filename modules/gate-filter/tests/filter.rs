@@ -180,8 +180,12 @@ fn ack_rejection_disconnect_and_session_fencing() {
     h.frame(7, 3, 52);
     h.frame(7, 4, 100);
     h.quiet();
+    let before_ack = gate_ipc::monotonic_ns();
     s.send_msg(&response(&p.msg, Some("queue_full"))).unwrap();
     let (s, p) = h.request(4);
+    // The candidate was already waiting, but selection follows the ACK.
+    let selected = p.msg["selected_ns"].as_u64().unwrap();
+    assert!((before_ack..=gate_ipc::monotonic_ns()).contains(&selected));
     h.frame(7, 5, 100);
     h.quiet();
     drop(s);

@@ -272,6 +272,10 @@ mod tests {
             msg.as_object_mut().unwrap().remove(key);
         }
         let small = Buffer::new(&msg, Inference, &[9; 16])?;
+        assert!(b.send(&msg, &[&packet.buffers[0], &small]).is_err());
+        msg["selected_ns"] = json!(-1);
+        assert!(b.send(&msg, &[&packet.buffers[0], &small]).is_err());
+        msg["selected_ns"] = json!(crate::monotonic_ns());
         b.send(&msg, &[&packet.buffers[0], &small])?;
         drop(packet);
         drop(b);
@@ -341,6 +345,7 @@ mod tests {
         assert!(b.recv().is_err());
         let mut enqueue = f.clone();
         enqueue["type"] = json!("enqueue");
+        enqueue["selected_ns"] = json!(crate::monotonic_ns());
         enqueue["original"] = image(2, 2, 8);
         enqueue["inference"] = image(2, 2, 8);
         let small = Buffer::new(&enqueue, Inference, &[0; 16])?;

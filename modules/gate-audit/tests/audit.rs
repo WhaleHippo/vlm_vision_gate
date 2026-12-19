@@ -196,6 +196,7 @@ impl Harness {
 
     fn send_frame(&self, source: &str, session: u64, id: u64) -> (Socket, Value) {
         let msg = json!({"type":"enqueue","source_id":source,"session_id":session.to_string(),
+            "selected_ns":gate_ipc::monotonic_ns(),
             "frame_id":id,"pts_ns":id*100,"original":image(16,8,50),"inference":image(16,8,48)});
         let original = Buffer::new(&msg, Role::Original, &[id as u8; 400]).unwrap();
         let small = Buffer::new(&msg, Role::Inference, &[100 + id as u8; 384]).unwrap();
@@ -671,19 +672,53 @@ fn clear_and_repeated_commands_preserve_pause_and_resume_obeys_existing_limits()
 }
 
 #[test]
+fn resume_rejects_delayed_selections_and_repeated_resume_keeps_the_same_cutoff() {
+    let mut h = Harness::start(&[("AUDIT_QUEUE_MEMORY_BYTES", "1")]);
+    let active = h.infer(&h.enqueue(1));
+    let fds = h.image_fds();
+    h.set_paused(true);
+
+    // Hold the first connection open so neither enqueue can be read until
+    // both management commands have been applied.
+    let hold = Socket::connect(h.path.join("in")).unwrap();
+    let (before, old) = h.send_frame("front", 7, 2);
+    h.set_paused(false);
+    let (after, new) = h.send_frame("front", 7, 3);
+    h.set_paused(false);
+    drop(hold);
+
+    let rejected = before.recv().unwrap().msg;
+    assert!(matches_response(&old, &rejected));
+    assert_eq!(rejected["error"], "audit_paused");
+    assert!(rejected.get("request_id").is_none());
+    assert!(h.spool().is_empty());
+    assert_eq!(h.image_fds(), fds);
+    drop(before);
+
+    let accepted = after.recv().unwrap().msg;
+    assert!(matches_response(&new, &accepted));
+    assert_eq!(accepted["ok"], true);
+    assert_eq!(h.spool().len(), 1);
+    h.finish(active, "door", 3);
+    h.finish(h.infer(&accepted), "door", 3);
+    h.shutdown();
+}
+
+#[test]
 fn racing_registration_and_pause_or_resume_process_only_accepted_frames_in_order() {
     let mut h = Harness::start(&[]);
     let active = h.infer(&h.enqueue(1));
     let mut accepted = vec![h.enqueue(2)];
     for id in 3..11 {
-        // Both sockets may have work pending. Either ordering is valid for
-        // this frame. The next registration must see the acknowledged state.
+        // Registration can beat a pause, but a frame selected while paused
+        // cannot be admitted even if the resume is processed first.
         let (socket, msg) = h.send_frame("front", 7, id);
         let paused = id % 2 == 1;
         h.set_paused(paused);
         let ack = socket.recv().unwrap().msg;
         assert!(matches_response(&msg, &ack));
         if ack["ok"] == true {
+            assert!(paused, "pre-resume selection was registered");
             accepted.push(ack);
         } else {
             assert_eq!(ack["error"], "audit_paused");

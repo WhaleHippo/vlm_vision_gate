@@ -15,7 +15,7 @@
 - `gate-supervisor`는 자식을 실행할 때 노드별 관리 소켓을 연결해 준다. 이 연결로 `configure`와 상태 통지를 주고받는다. 데이터 수신자는 배정받은 내부 소켓 주소에서 요청을 받고 송신자가 직접 연결한다. 결과는 같은 연결로 돌려준다. SSH 터널 등록은 [별도 호스트 연결](streaming.md#ssh-터널-종료-감지안)이다.
 - 모든 패킷에 값이 1인 정수 `version`과 문자열 `type`을 넣는다. 표의 FD 수는 요청 기준이다. 응답과 관리 메시지에는 FD가 없다. 소켓에 쓰기 성공한 시점과 상대가 처리에 성공한 시점을 구분한다.
 - 응답이 있는 요청의 결과에는 아래 대응 키와 불리언 `ok`를 넣는다. 실패 시 `ok: false`와 사유 코드 `error`를 반환한다. 버전·유형 불일치, 패킷 잘림 등으로 요청을 식별할 수 없으면 FD를 닫고 해당 연결만 종료한다. 단절 시 인계가 끝나지 않은 요청만 정리한다. 등록이 완료된 판정은 유지하며, 이전 연결에서 늦게 온 응답과 중복 응답은 버린다.
-- `source_id`, `session_id`, `connection_id`, `command_id`, `management_id`, `request_id`, `detection_id`는 비어 있지 않은 문자열이다. `frame_id`와 `generation`은 0 이상의 정수다. 검출 기한은 같은 호스트의 `CLOCK_MONOTONIC`을 기준으로 나노초로 표시한다.
+- `source_id`, `session_id`, `connection_id`, `command_id`, `management_id`, `request_id`, `detection_id`는 비어 있지 않은 문자열이다. `frame_id`와 `generation`은 0 이상의 정수다. 검출 기한과 선별·재개 시각은 같은 호스트의 `CLOCK_MONOTONIC`을 기준으로 나노초로 표시한다.
 
 ### 관리와 송출 제어
 
@@ -41,7 +41,7 @@
 | `frame` | `gate-ingest` → `gate-stream` | 원본 1개. 구독 이후 활성 채널의 프레임만 전송 | 응답 없음. [독립된 송출 큐](#입력-분기와-큐-포화) 사용 |
 | `frame` | `gate-ingest` → `gate-filter` | 원본 1개. 지정한 한 소스에서 0.5~1.0초마다 후보 한 장 전송 | 응답 없음. [선별 전 후보 큐](#입력-분기와-큐-포화) 사용 |
 | `detect` → `detect_result` | `gate-stream` 또는 `gate-storage` → `gate-yunet` | 요청 이미지 1개, `purpose`(`stream` 또는 `storage`), `detection_id`, 단조 시계 기준 만료 시각 `deadline_ns` | 프레임 키·용도·검출 ID를 돌려준다. 성공 시 `faces`에 [좌표 목록](#프레임-한-장의-예시)을 담는다. 빈 배열도 성공이다. |
-| `enqueue` → `enqueue_result` | `gate-filter` → `gate-audit` | [선별한 프레임](preprocessing.md)의 [원본과 판정용 이미지](#같은-프레임의-용도-구분) 순서로 2개. 판정용 긴 변은 최대 960px | 프레임 키로 [등록 성공 또는 거부](#판정-큐-등록-확인)를 알린다. 성공 시 `gate-audit`가 부여한 `request_id`와 실제 등록에 사용한 `list_version`을 포함한다. |
+| `enqueue` → `enqueue_result` | `gate-filter` → `gate-audit` | [선별](preprocessing.md) 시각 `selected_ns`(부호 없는 64비트 정수)를 넣고 [원본과 판정용 이미지](#같은-프레임의-용도-구분) 순서로 FD 2개를 전달한다. 판정용 긴 변은 최대 960px | 프레임 키로 [등록 성공 또는 거부](#판정-큐-등록-확인)를 알린다. 성공 시 `gate-audit`가 부여한 `request_id`와 실제 등록에 사용한 `list_version`을 포함한다. |
 | `infer` → `infer_result` | `gate-audit` → `gate-vlm-client` | 판정용 이미지 1개, `request_id`, `prompt`, [호출 제한 시간](d315aop.md#vlm-응답-기한) `timeout_seconds` | `request_id`와 추출한 답변 문자열 `text` 또는 오류를 돌려준다. [두 필드 검증](audit.md#판정-응답-규격)은 `gate-audit`가 맡는다. |
 | `infer_started` | `gate-vlm-client` → `gate-audit` | FD 없음. `infer`의 `notify_start`가 `true`이면 HTTP 호출 직전에 같은 `request_id`를 한 번 보낸다. | 호출 전 준비 오류는 시작 통지 없이 `infer_result`로 보낸다. |
 | `store` → `store_result` | `gate-audit` → `gate-storage` | 입력 해상도 원본 1개와 [검증된 결과 필드](audit.md#결과-예시). 공통 프레임 키는 중복하지 않는다. | `request_id`와 프레임 키로 [파일 쌍 저장](storage.md#저장-단위) 성공 또는 실패를 비동기 통지한다. TCP 수신 완료를 기다리지 않는다. |
@@ -129,7 +129,9 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 2. `gate-filter`는 응답의 입력·세션·프레임 ID가 등록 요청과 일치하는지 확인한다. 등록에 성공한 경우에만 해당 프레임의 축소 사본을 비교 기준으로 확정한다. 일시정지, 큐 포화 또는 임시 파일 쓰기 실패로 거부된 건과 이전 세션의 지연 응답은 기준을 바꾸지 않는다.
 3. 등록 결과가 확정되기 전에 도착한 후보는 [선별 전 후보 큐](#입력-분기와-큐-포화)에서 순서를 기다린다. 등록 확인이나 임시 파일 쓰기가 지연돼도 `gate-ingest`의 송출 경로는 계속 동작한다. 등록이 끝나면 다음 후보를 비교한다. 앞선 VLM 호출의 완료나 저장 결과는 기다리지 않는다.
 
-일시정지 중에는 `gate-audit`가 정상적인 등록 요청에도 프레임 키와 `ok: false`, `error: "audit_paused"`를 담은 `enqueue_result`를 반환한다. 순번 부여·용량 예약·임시 파일 작성 전에 두 FD와 매핑을 해제한다. `gate-filter`는 해당 후보를 다시 보내지 않는다.
+`gate-filter`는 품질과 유사도 검사를 통과한 직후, 판정용 이미지를 만들기 전에 `selected_ns`를 기록한다. `gate-audit`는 일시정지에서 등록 허용으로 전환할 때만 재개 시각을 갱신한다. 이미 등록을 허용한 상태에서 `audit_resume`을 반복해도 이 시각은 유지한다.
+
+일시정지 중이거나 `selected_ns`가 마지막 재개 시각보다 이르거나 같으면 `gate-audit`는 프레임 키와 `ok: false`, `error: "audit_paused"`를 담은 `enqueue_result`를 반환한다. 순번 부여·용량 예약·임시 파일 작성 전에 두 FD와 매핑을 해제한다. `gate-filter`는 해당 후보를 다시 보내지 않는다.
 
 ## 판정 큐의 메모리와 임시 파일
 

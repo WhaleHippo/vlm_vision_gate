@@ -2,7 +2,7 @@ use crate::{
     config::{Config, Script},
     spool,
 };
-use gate_ipc::{Buffer, Packet, response};
+use gate_ipc::{Buffer, Packet, monotonic_ns, response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -77,6 +77,7 @@ pub struct Queue {
     fifo: Arc<Fifo>,
     usage: Arc<Mutex<Usage>>,
     paused: bool,
+    resumed_ns: Option<u64>,
     run: u128,
     seq: u64,
 }
@@ -115,6 +116,7 @@ pub fn channel() -> (Queue, Worker) {
             fifo: Arc::clone(&fifo),
             usage: Arc::default(),
             paused: false,
+            resumed_ns: None,
             run,
             seq: 0,
         },
@@ -141,6 +143,9 @@ impl Queue {
     // The dispatcher serializes this with register(). The worker drains the
     // FIFO independently and never consults the admission flag.
     pub fn set_paused(&mut self, paused: bool) {
+        if self.paused && !paused {
+            self.resumed_ns = Some(monotonic_ns());
+        }
         self.paused = paused;
     }
 
@@ -183,7 +188,10 @@ impl Queue {
         if !valid_images(&msg) {
             return Err("invalid_dimensions");
         }
-        if self.paused {
+        // A selection made before resume can arrive on the data socket
+        // after the management socket has already acknowledged resume.
+        let selected_ns = msg["selected_ns"].as_u64().unwrap();
+        if self.paused || self.resumed_ns.is_some_and(|cutoff| selected_ns <= cutoff) {
             return Err("audit_paused");
         }
         if scripts.is_empty() {

@@ -1,4 +1,4 @@
-use gate_ipc::{Buffer, Packet, Role, image};
+use gate_ipc::{Buffer, Packet, Role, image, monotonic_ns};
 use image::{ImageBuffer, Rgb, RgbImage, imageops};
 use serde_json::{Value, json};
 use std::{borrow::Cow, io};
@@ -77,6 +77,8 @@ fn pixels(frame: &Packet) -> io::Result<ImageBuffer<Rgb<u8>, Cow<'_, [u8]>>> {
 }
 
 pub fn enqueue(frame: &Packet) -> io::Result<(Value, Buffer)> {
+    // Selection has just passed. Resizing and IPC can span a resume.
+    let selected_ns = monotonic_ns();
     let m = &frame.msg;
     let pixels = pixels(frame)?;
     let (w, h) = pixels.dimensions();
@@ -90,7 +92,7 @@ pub fn enqueue(frame: &Packet) -> io::Result<(Value, Buffer)> {
     };
     let request = json!({
         "type":"enqueue", "source_id":m["source_id"], "session_id":m["session_id"],
-        "frame_id":m["frame_id"], "pts_ns":m["pts_ns"],
+        "frame_id":m["frame_id"], "pts_ns":m["pts_ns"], "selected_ns":selected_ns,
         "original":image(w,h,m["stride_bytes"].as_u64().unwrap() as usize),
         "inference":image(iw,ih,iw as usize * 3)
     });

@@ -149,7 +149,8 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
     {
         return Err(invalid("missing or invalid pts_ns"));
     }
-    if ty == "detect" && !msg["deadline_ns"].is_u64()
+    if ty == "enqueue" && !msg["selected_ns"].is_u64()
+        || ty == "detect" && !msg["deadline_ns"].is_u64()
         || ty == "infer"
             && (!text(msg, "prompt")
                 || msg["timeout_seconds"].as_u64().unwrap_or(0) == 0
