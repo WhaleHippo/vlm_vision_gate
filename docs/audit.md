@@ -75,13 +75,15 @@ audit:
 
 ## 로컬 VLM의 OpenAI 호환 API
 
-[D52~D56](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 환경변수에서 [서버 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id), [호출 방식](d315aop.md#vlm-호출-방식-선택)을 읽는다. 기본값은 Chat Completions이며 Responses도 지원한다. **판정 요청 한 건은 선택한 경로로 한 번만 보낸다.** 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답에는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
+[D52~D57](decisions.md#확정-사항)에 따라 `gate-vlm-client`는 환경변수에서 [서버 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id), [호출 방식](d315aop.md#vlm-호출-방식-선택)을 읽는다. 기본값은 Chat Completions이며 Responses도 지원한다. **판정 요청 한 건은 선택한 경로로 한 번만 보낸다.** 이미지와 프롬프트를 외부 서비스로 보내지 않는다. 응답에는 [`gate-audit`에서 받은 요청 ID](ipc.md#통신-방식)를 그대로 사용한다.
 
 두 API 모두 [`VLM_API_KEY`](d315aop.md#vlm-api-인증)에 키를 지정하면 `Authorization: Bearer <키>` 헤더를 보낸다. 미지정 시 `Authorization` 헤더를 생략한다. 인증이 거부되면 오류를 기록하고 다음 판정으로 넘어간다. 키를 빼고 같은 요청을 다시 보내지 않는다.
 
 [vLLM의 OpenAI 호환 서버](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/)는 두 경로를 모두 제공한다. 실제로 사용하는 vLLM 버전과 모델에서 이미지 한 장과 텍스트를 함께 처리할 수 있는지 확인한다. Chat Completions에는 모델에 맞는 채팅 템플릿이 필요하다.
 
-아래는 [이미지 입력 규격](https://developers.openai.com/api/docs/guides/images-vision)에 맞춘 **설계 예시**다. 두 API 모두 `model`에는 `VLM_MODEL_ID` 값을 넣고 `stream`은 `false`로 둔다. 큐에 등록한 `audit.prompt`와 블러 전 판정용 이미지 한 장을 보낸다. 이미지는 [Base64 데이터 URL](https://docs.vllm.ai/en/stable/features/multimodal_inputs/)로 넣는 안이다.
+`gate-vlm-client`는 호출 직전에 긴 변이 최대 960px인 블러 전 판정용 이미지 한 장을 [환경변수로 선택한 형식](d315aop.md#vlm-전송용-이미지-형식)으로 인코딩한다. 기본값은 **JPEG 품질 90**이며 무손실 PNG와 무손실 WebP도 선택할 수 있다. 두 API 모두 이미지를 [Base64 데이터 URL](https://docs.vllm.ai/en/stable/features/multimodal_inputs/)로 만들어 큐에 등록한 `audit.prompt`와 함께 보낸다.
+
+아래는 [이미지 입력 규격](https://developers.openai.com/api/docs/guides/images-vision)에 맞춘 **설계 예시**다. 두 API 모두 `model`에는 `VLM_MODEL_ID` 값을 넣고 `stream`은 `false`로 둔다.
 
 | 항목 | [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) | [Responses](https://developers.openai.com/api/docs/guides/text) |
 | --- | --- | --- |
@@ -93,9 +95,9 @@ audit:
 
 Responses의 `output`에는 추론 정보가 먼저 올 수 있다. [응답 구조](https://developers.openai.com/api/docs/guides/text)에 따라 항목의 유형을 확인하고, 완료된 답변에서 판정 문자열을 꺼낸다. 두 방식 모두 `gate-audit`가 이 문자열을 JSON으로 파싱하고 [판정 내용](#결과-예시)을 검증한다.
 
-HTTP 오류, 응답 기한 초과, 거부·미완료 응답, 판정 내용 누락이나 형식 오류는 [호출 실패](#판정-큐와-순차-처리)로 처리한다. 클라이언트의 자동 재시도를 끄고 다른 경로로 재전송하지 않는다. 오류를 기록한 뒤 다음 요청으로 넘어간다.
+이미지 인코딩 오류, HTTP 오류, 응답 기한 초과, 거부·미완료 응답, 판정 내용 누락이나 형식 오류는 [호출 실패](#판정-큐와-순차-처리)로 처리한다. 클라이언트의 자동 재시도를 끈다. 같은 요청을 다른 이미지 형식이나 다른 경로로 재전송하지 않는다. 오류를 기록한 뒤 다음 요청으로 넘어간다.
 
-이미지 인코딩 방식과 요청별 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
+요청별 응답 기한은 [Q04](decisions.md#구현-전에-확인할-질문)에 남아 있다.
 
 ## 결과 예시
 

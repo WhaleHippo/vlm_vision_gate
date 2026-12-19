@@ -15,6 +15,7 @@
 | 로컬 vLLM 서버 주소와 모델 ID를 환경변수로 지정하는 방법 | [VLM 접속 주소와 모델 ID](d315aop.md#vlm-접속-주소와-모델-id) |
 | Chat Completions 기본값과 Responses 선택 예시 | [VLM 호출 방식 선택](d315aop.md#vlm-호출-방식-선택) |
 | `VLM_API_KEY`로 로컬 VLM 호출에 Bearer 인증을 적용하는 방법 | [VLM API 인증](d315aop.md#vlm-api-인증) |
+| JPEG 품질 90 기본값, 무손실 PNG·WebP 선택과 Base64 전송 | [VLM 전송용 이미지 형식](d315aop.md#vlm-전송용-이미지-형식) |
 | 기동 시 판정 큐의 최대 건수와 전체 용량, 메모리 한도 지정 | [판정 큐 환경변수 제안](d315aop.md#판정-큐-환경변수-제안) |
 | `image.webp`와 `result.json` 저장 예시, 사진별 얼굴 블러와 보관 기간 변경 | [판정 결과와 사진 보관](storage.md) |
 | 내부망에서 TCP로 직접 접속해 새로 저장된 JSON과 무손실 WebP를 한 쌍으로 받는 방법 | [TCP 판정 결과 수신](storage.md#tcp-판정-결과-수신) |
