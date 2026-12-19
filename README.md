@@ -40,6 +40,6 @@
 
 ## 설계 문서
 
-[전체 문서](docs/README.md) · [아키텍처 구조도](docs/architecture.md) · [Rust 모듈 구성](modules/README.md) · [확정 사항과 남은 질문](docs/decisions.md)
+[전체 문서](docs/README.md) · [아키텍처 구조도](docs/architecture.md) · [Rust 모듈 구성](modules/README.md) · [확정 사항과 보류한 질문](docs/decisions.md)
 
 저장소의 [MIT 라이선스](LICENSE)와 [개발 지침](AGENTS.md)을 따른다. 의존성을 선정할 때 GPL·LGPL을 피한다.
