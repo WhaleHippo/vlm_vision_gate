@@ -13,6 +13,8 @@ const LIMIT: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(120);
 const YAML: &str = "version: 1\naudit:\n  id: door\n  revision: 3\n  prompt: 'test-only prompt'\n";
 const VALID: &str = r#"{"verdict":"pass","reason":"door is closed"}"#;
+// Frames 101–103 arrive just before KST midnight.
+const RECEIVED_MS: u64 = 1_797_605_999_890;
 
 fn launch(root: &Path, settings: &[(&str, &str)]) -> (Child, Socket, Value) {
     let (management, child) = Socket::pair().unwrap();
@@ -82,6 +84,14 @@ fn reply(msg: &Value, text: &str) -> Value {
     let mut answer = response(msg, None);
     answer["text"] = json!(text);
     answer
+}
+
+fn pass((socket, msg): (Socket, Value)) {
+    socket.send_msg(&reply(&msg, VALID)).unwrap();
+}
+
+fn results(packet: &Packet) -> Vec<Value> {
+    serde_json::from_slice(packet.buffers[1].bytes()).unwrap()
 }
 
 fn started(socket: &Socket, msg: &Value) {
@@ -197,6 +207,7 @@ impl Harness {
     fn send_frame(&self, source: &str, session: u64, id: u64) -> (Socket, Value) {
         let msg = json!({"type":"enqueue","source_id":source,"session_id":session.to_string(),
             "selected_ns":gate_ipc::monotonic_ns(),
+            "received_at_unix_ms": RECEIVED_MS + id,
             "frame_id":id,"pts_ns":id*100,"original":image(16,8,50),"inference":image(16,8,48)});
         let original = Buffer::new(&msg, Role::Original, &[id as u8; 400]).unwrap();
         let small = Buffer::new(&msg, Role::Inference, &[100 + id as u8; 384]).unwrap();
@@ -247,10 +258,10 @@ impl Harness {
     }
 
     fn stored(&self, ack: &Value) -> (Socket, Packet) {
-        self.stored_for(ack, "door", 3)
+        self.stored_for(ack, &[(1, "door", 3)])
     }
 
-    fn stored_for(&self, ack: &Value, audit_id: &str, revision: u64) -> (Socket, Packet) {
+    fn stored_for(&self, ack: &Value, expected: &[(usize, &str, u64)]) -> (Socket, Packet) {
         let s = accept(&self.storage, LIMIT).expect("missing store");
         let p = s.recv().unwrap();
         let id = ack["frame_id"].as_u64().unwrap();
@@ -258,20 +269,48 @@ impl Harness {
         for key in ["source_id", "session_id", "frame_id", "request_id"] {
             assert_eq!(p.msg[key], ack[key]);
         }
-        assert_eq!(p.msg["audit_id"], audit_id);
-        assert_eq!(p.msg["revision"], revision);
-        assert_eq!(p.msg["status"], "ok");
+        assert_eq!(p.msg["received_at_unix_ms"], RECEIVED_MS + id);
         assert_eq!(p.msg["pts_ns"], id * 100);
         assert_eq!(p.msg["stride_bytes"], 50);
+        assert_eq!(p.buffers.len(), 2);
         assert_eq!(p.buffers[0].bytes(), &[id as u8; 400]);
-        assert!(p.msg.get("prompt").is_none());
+        assert_eq!(p.msg["results_bytes"], p.buffers[1].bytes().len());
+        for key in [
+            "prompt", "audit_id", "revision", "status", "verdict", "reason", "results",
+        ] {
+            assert!(p.msg.get(key).is_none(), "unexpected header field {key}");
+        }
+        let rows = results(&p);
+        assert_eq!(rows.len(), expected.len());
+        let base = ack["request_id"].as_str().unwrap();
+        for (row, &(call, audit_id, revision)) in rows.iter().zip(expected) {
+            let request = if call == 1 {
+                base.to_owned()
+            } else {
+                format!("{base}-{call}")
+            };
+            assert_eq!(row["request_id"], request);
+            assert_eq!(row["audit_id"], audit_id);
+            assert_eq!(row["revision"], revision);
+            assert_eq!(row["status"], "ok");
+            assert!(matches!(
+                row["verdict"].as_str(),
+                Some("pass" | "fail" | "unknown")
+            ));
+            assert!(!row["reason"].as_str().unwrap().trim().is_empty());
+            assert_eq!(row.as_object().unwrap().len(), 6);
+        }
         (s, p)
+    }
+
+    fn saved(&self, ack: &Value, expected: &[(usize, &str, u64)]) {
+        let (socket, packet) = self.stored_for(ack, expected);
+        socket.send_msg(&response(&packet.msg, None)).unwrap();
     }
 
     fn finish(&self, (socket, msg): (Socket, Value), audit_id: &str, revision: u64) {
         socket.send_msg(&reply(&msg, VALID)).unwrap();
-        let (socket, packet) = self.stored_for(&msg, audit_id, revision);
-        socket.send_msg(&response(&packet.msg, None)).unwrap();
+        self.saved(&msg, &[(1, audit_id, revision)]);
     }
 }
 
@@ -304,7 +343,7 @@ fn memory_and_disk_keep_fifo_while_newest_is_rejected() {
         .send_msg(&reply(&c_msg, r#"{"verdict":"fail","reason":"open"}"#))
         .unwrap();
     let (second, p) = h.stored(&c);
-    assert_eq!(p.msg["verdict"], "fail");
+    assert_eq!(results(&p)[0]["verdict"], "fail");
     store
         .send_msg(&response(&stored.msg, Some("write_error")))
         .unwrap();
@@ -345,10 +384,75 @@ fn full_size_valid_answer_keeps_reason_and_metadata_when_stored() {
     let full = answer(&reason);
     assert_eq!(full.to_string().len(), gate_ipc::MAX_PACKET);
     socket.send_msg(&full).unwrap();
-    let (store, packet) = h.stored_for(&ack, &id, 1);
-    assert!(packet.msg.to_string().len() > gate_ipc::MAX_PACKET);
-    assert_eq!(packet.msg["reason"], reason);
+    let (store, packet) = h.stored_for(&ack, &[(1, &id, 1)]);
+    assert!(packet.msg.to_string().len() < gate_ipc::MAX_PACKET);
+    assert!(packet.buffers[1].bytes().len() > gate_ipc::MAX_PACKET);
+    assert_eq!(results(&packet)[0]["reason"], reason);
     store.send_msg(&response(&packet.msg, None)).unwrap();
+    h.shutdown();
+}
+
+#[test]
+fn first_failure_keeps_registration_id_and_all_failures_skip_storage() {
+    let mut h = Harness::start(&[]);
+    h.apply(json!({"op":"audit_add","audit_id":"B","prompt":"B"}));
+    let ack = h.enqueue(1);
+    let (s, first) = h.infer(&ack);
+    s.send_msg(&response(&first, Some("http_error"))).unwrap();
+    let (s, second) = h.infer_for(&ack, 2, "B");
+    s.send_msg(&reply(
+        &second,
+        r#"{"verdict":"unknown","reason":"가려짐"}"#,
+    ))
+    .unwrap();
+    let (store, packet) = h.stored_for(&ack, &[(2, "B", 1)]);
+    let rows = results(&packet);
+    assert_eq!(rows[0]["verdict"], "unknown");
+    assert_eq!(rows[0]["reason"], "가려짐");
+    store.send_msg(&response(&packet.msg, None)).unwrap();
+
+    let failed = h.enqueue(2);
+    let (s, first) = h.infer(&failed);
+    s.send_msg(&reply(&first, "invalid")).unwrap();
+    let (s, second) = h.infer_for(&failed, 2, "B");
+    s.send_msg(&response(&second, Some("http_error"))).unwrap();
+    let next = h.enqueue(3);
+    pass(h.infer(&next));
+    pass(h.infer_for(&next, 2, "B"));
+    h.saved(&next, &[(1, "door", 3), (2, "B", 1)]);
+    assert!(accept(&h.storage, QUIET).is_none());
+    h.shutdown();
+}
+
+#[test]
+fn thirty_two_long_answers_share_one_original_and_one_result_buffer() {
+    let mut h = Harness::start(&[]);
+    let ids: Vec<_> = (2..=gate_ipc::MAX_AUDITS)
+        .map(|i| format!("p{i}"))
+        .collect();
+    for id in &ids {
+        h.apply(json!({"op":"audit_add","audit_id":id,"prompt":id}));
+    }
+    let ack = h.enqueue(1);
+    let mut expected = vec![(1, "door", 3)];
+    expected.extend(
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| (i + 2, id.as_str(), 1)),
+    );
+    let reason = "가".repeat(20_000);
+    let text = json!({"verdict":"pass", "reason":reason}).to_string();
+    for &(call, id, _) in &expected {
+        let prompt = if call == 1 { "test-only prompt" } else { id };
+        let (s, query) = h.infer_for(&ack, call, prompt);
+        s.send_msg(&reply(&query, &text)).unwrap();
+    }
+    let (store, packet) = h.stored_for(&ack, &expected);
+    assert!(packet.buffers[1].bytes().len() > gate_ipc::MAX_PACKET);
+    assert!(results(&packet).iter().all(|row| row["reason"] == reason));
+    store.send_msg(&response(&packet.msg, None)).unwrap();
+    assert!(accept(&h.storage, QUIET).is_none());
+    assert!(h.image_fds().is_empty());
     h.shutdown();
 }
 
@@ -364,7 +468,7 @@ fn timeout_ignores_late_result_and_slow_storage_does_not_block() {
     second.send_msg(&reply(&first, VALID)).unwrap();
     second.send_msg(&reply(&m, VALID)).unwrap();
     let (_slow, p) = h.stored(&b);
-    assert_eq!(p.msg["reason"], "door is closed");
+    assert_eq!(results(&p)[0]["reason"], "door is closed");
     let _busy = h.infer(&c);
     assert!(accept(&h.storage, QUIET).is_none());
     h.shutdown();
@@ -388,7 +492,7 @@ fn invalid_verdicts_are_never_stored() {
         s.send_msg(&reply(&msg, text)).unwrap();
         if index == 0 {
             let (socket, p) = h.stored(&ack);
-            assert_eq!(p.msg["verdict"], "unknown");
+            assert_eq!(results(&p)[0]["verdict"], "unknown");
             socket.send_msg(&response(&p.msg, None)).unwrap();
         }
     }
@@ -533,24 +637,16 @@ fn slow_storage_is_bounded_until_a_matching_ack_releases_capacity() {
 }
 
 #[test]
-fn shutdown_finishes_in_flight_work_without_starting_another_inference() {
+fn shutdown_drops_partial_results_and_does_not_start_another_inference() {
     let mut h = Harness::start(&[("AUDIT_QUEUE_MEMORY_BYTES", "1")]);
     h.apply(json!({"op":"audit_add","audit_id":"B","prompt":"private prompt"}));
     let ack = h.enqueue(1);
-    let (s, m) = h.infer(&ack);
+    pass(h.infer(&ack));
+    let _active = h.infer_for(&ack, 2, "private prompt");
     h.enqueue(2);
-    let shutdown = json!({"type":"shutdown"});
-    h.management.send_msg(&shutdown).unwrap();
-    thread::sleep(Duration::from_millis(60));
-    s.send_msg(&reply(&m, VALID)).unwrap();
-    let (storage, packet) = h.stored(&ack);
-    storage.send_msg(&response(&packet.msg, None)).unwrap();
-    assert!(matches_response(
-        &shutdown,
-        &h.management.recv().unwrap().msg
-    ));
-    assert!(h.child.wait().unwrap().success());
+    h.shutdown();
     assert!(h.spool().is_empty());
+    assert!(accept(&h.storage, QUIET).is_none());
     assert!(accept(&h.vlm, QUIET).is_none());
 }
 
@@ -584,13 +680,17 @@ fn all_calls_use_snapshot_from_registration_across_memory_disk_and_empty_catalog
     assert!(rejected.get("list_version").is_none());
     assert!(accept(&h.vlm, QUIET).is_none());
 
-    h.finish(active, "door", 3);
-    h.finish(h.infer_for(&a, 2, b), "B", 1);
-    h.finish(h.infer(&memory), "door", 3);
-    h.finish(h.infer_for(&memory, 2, b), "B", 1);
-    h.finish(h.infer_for(&disk, 1, b), "B", 1);
+    let original_list = [(1, "door", 3), (2, "B", 1)];
+    pass(active);
+    pass(h.infer_for(&a, 2, b));
+    h.saved(&a, &original_list);
+    pass(h.infer(&memory));
+    pass(h.infer_for(&memory, 2, b));
+    h.saved(&memory, &original_list);
+    pass(h.infer_for(&disk, 1, b));
     assert!(h.spool().is_empty());
-    h.finish(h.infer_for(&disk, 2, changed), "door", 4);
+    pass(h.infer_for(&disk, 2, changed));
+    h.saved(&disk, &[(1, "B", 1), (2, "door", 4)]);
     assert!(accept(&h.vlm, QUIET).is_none());
     h.apply(json!({"op":"audit_add","audit_id":"door","prompt":changed}));
     let resumed = h.enqueue(105);
@@ -622,11 +722,14 @@ fn pause_drains_memory_and_disk_with_their_prompts_but_releases_new_frames() {
     h.rejected_while_paused(8, 1);
     assert!(accept(&h.vlm, QUIET).is_none());
 
-    h.finish(active, "door", 3);
-    h.finish(h.infer_for(&first, 2, b), "B", 1);
+    let expected = [(1, "door", 3), (2, "B", 1)];
+    pass(active);
+    pass(h.infer_for(&first, 2, b));
+    h.saved(&first, &expected);
     for ack in [memory, disk] {
-        h.finish(h.infer(&ack), "door", 3);
-        h.finish(h.infer_for(&ack, 2, b), "B", 1);
+        pass(h.infer(&ack));
+        pass(h.infer_for(&ack, 2, b));
+        h.saved(&ack, &expected);
     }
     assert!(h.spool().is_empty());
     h.rejected_while_paused(8, 2);
@@ -754,7 +857,6 @@ fn clear_detaches_only_waiting_frames_and_keeps_the_active_fd_pair() {
     let active = h.image_fds();
     assert_eq!(active.len(), 2);
     first.send_msg(&reply(&query, VALID)).unwrap();
-    let (store, handed_off) = h.stored(&a);
     let second = h.infer_for(&a, 2, b);
     assert_eq!(h.image_fds(), active);
     h.enqueue(102);
@@ -780,12 +882,17 @@ fn clear_detaches_only_waiting_frames_and_keeps_the_active_fd_pair() {
     assert!(accept(&h.storage, QUIET).is_none());
     let d = h.enqueue(104);
     assert_eq!(h.spool(), vec![other]);
+    let expected = [(1, "door", 3), (2, "B", 1), (3, "C", 1)];
+    pass(second);
+    pass(h.infer_for(&a, 3, c));
+    let (store, handed_off) = h.stored_for(&a, &expected);
+    let next = h.infer(&d);
+    assert_eq!(h.clear(), 0);
     store.send_msg(&response(&handed_off.msg, None)).unwrap();
-    h.finish(second, "B", 1);
-    h.finish(h.infer_for(&a, 3, c), "C", 1);
-    h.finish(h.infer(&d), "door", 3);
-    h.finish(h.infer_for(&d, 2, b), "B", 1);
-    h.finish(h.infer_for(&d, 3, c), "C", 1);
+    pass(next);
+    pass(h.infer_for(&d, 2, b));
+    pass(h.infer_for(&d, 3, c));
+    h.saved(&d, &expected);
     assert!(accept(&h.vlm, QUIET).is_none());
     assert!(h.image_fds().is_empty());
     h.shutdown();
@@ -835,7 +942,7 @@ fn outstanding_registration_and_clear_remove_each_frame_exactly_once() {
 }
 
 #[test]
-fn prompt_timeout_stale_reply_bad_json_and_failed_store_do_not_skip_remaining_calls() {
+fn prompt_timeout_stale_reply_and_bad_json_keep_other_results_in_call_order() {
     let mut h = Harness::start(&[("VLM_TIMEOUT_SECONDS", "1")]);
     for id in ["B", "C", "D"] {
         h.apply(json!({"op":"audit_add","audit_id":id,"prompt":id}));
@@ -843,16 +950,16 @@ fn prompt_timeout_stale_reply_bad_json_and_failed_store_do_not_skip_remaining_ca
     let ack = h.enqueue(1);
     let (first, m) = h.infer(&ack);
     first.send_msg(&reply(&m, VALID)).unwrap();
-    let (store, sent) = h.stored(&ack);
-    store
-        .send_msg(&response(&sent.msg, Some("write_error")))
-        .unwrap();
     let (late, old) = h.infer_for(&ack, 2, "B");
     let (third, current) = h.infer_for(&ack, 3, "C");
     let _ = late.send_msg(&reply(&old, VALID));
     third.send_msg(&reply(&old, VALID)).unwrap();
     third.send_msg(&reply(&current, "bad json")).unwrap();
-    h.finish(h.infer_for(&ack, 4, "D"), "D", 1);
+    pass(h.infer_for(&ack, 4, "D"));
+    let (store, sent) = h.stored_for(&ack, &[(1, "door", 3), (4, "D", 1)]);
+    store
+        .send_msg(&response(&sent.msg, Some("write_error")))
+        .unwrap();
     assert!(accept(&h.storage, QUIET).is_none());
     assert!(accept(&h.vlm, QUIET).is_none());
     h.shutdown();

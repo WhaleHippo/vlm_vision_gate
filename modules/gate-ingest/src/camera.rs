@@ -211,6 +211,7 @@ mod tests {
                 assert_eq!(pkt.msg["session_id"], new);
                 assert_eq!(pkt.msg["frame_id"], 1);
                 assert!(pkt.msg["pts_ns"].is_null());
+                assert!(pkt.msg["received_at_unix_ms"].is_u64());
                 assert_eq!(pkt.msg["width"], 2);
                 assert_eq!(pkt.msg["height"], 4);
                 assert_eq!(pkt.msg["stride_bytes"], 6);

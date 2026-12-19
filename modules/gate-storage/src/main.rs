@@ -1,11 +1,13 @@
 mod archive;
 mod delivery;
 mod photo;
+mod record;
 mod retention;
 
-use archive::{Archive, Decision};
+use archive::Archive;
 use delivery::Delivery;
 use gate_ipc::{Listener, Packet, Socket, response};
+use record::Frame;
 use serde_json::Value;
 use std::{
     io,
@@ -24,7 +26,7 @@ const MAX_BYTES: usize = 128 * 1024 * 1024;
 struct Job {
     packet: Packet,
     socket: Socket,
-    decision: Decision,
+    size: usize,
 }
 
 #[derive(Default)]
@@ -55,14 +57,11 @@ fn accept(socket: Socket, queue: &SyncSender<Job>, load: &Mutex<Load>) -> io::Re
     if packet.msg["type"] != "store" {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let decision = serde_json::from_value::<Decision>(packet.msg.clone())
-        .ok()
-        .filter(Decision::valid);
-    let Some(decision) = decision else {
-        reply(&socket, &packet.msg, Some("invalid_result"));
-        return Ok(());
-    };
-    let size = packet.buffers[0].bytes().len();
+    let size = packet
+        .buffers
+        .iter()
+        .map(|b| b.bytes().len())
+        .sum::<usize>();
     let mut load = load.lock().unwrap();
     if load.count >= MAX_COUNT || size > MAX_BYTES - load.bytes {
         drop(load);
@@ -73,7 +72,7 @@ fn accept(socket: Socket, queue: &SyncSender<Job>, load: &Mutex<Load>) -> io::Re
         .try_send(Job {
             packet,
             socket,
-            decision,
+            size,
         })
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
     load.count += 1;
@@ -91,15 +90,15 @@ fn writer(
     for Job {
         packet,
         socket,
-        decision,
+        size,
     } in queue
     {
         let started = Instant::now();
-        let size = packet.buffers[0].bytes().len();
         let result = (|| {
+            let frame = Frame::from_packet(&packet).ok_or("invalid_result")?;
             let root = archive.root().map_err(|_| "mount_unavailable")?;
             let photo = photo::encode(&packet, &detector)?;
-            archive.save(&root, decision, photo, &delivery)
+            archive.save(&root, frame, photo, &delivery)
         })();
         drop(packet.buffers);
         {

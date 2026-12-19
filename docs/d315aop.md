@@ -147,7 +147,7 @@ dpkg-query -W nvidia-l4t-core
 
 - [판정 큐 임시 경로](storage.md#판정-대기용-임시-파일) `/var/spool/vision-gate/audit`는 컨테이너 내부 쓰기 공간으로만 사용한다. Dockerfile의 `VOLUME`이나 실행 시 마운트를 지정하지 않는다.
 - 호스트에서 실제 SSD/HDD가 연결된 경로를 확인한다. 예를 들어 `/mnt/ssd/vision-gate/audit`를 컨테이너의 `/var/lib/vision-gate/audit`에 연결한다. 컨테이너를 교체해도 같은 경로를 사용한다. 마운트 누락과 디스크 쓰기 실패는 따로 확인한다.
-- [보관 기간 설정안](storage.md)은 기본 7일이다. 시작 시 환경변수 `AUDIT_RETENTION_DAYS`로 변경하거나 실행 중 호스트에서 설정 디렉터리의 `storage.yaml`을 바꾼다. `storage.yaml`을 둔 `/etc/vision-gate`는 컨테이너에서 읽기 전용으로 마운트한다.
+- [보관 기간 설정](storage.md)은 기본 7일이다. 시작 시 환경변수 `AUDIT_RETENTION_DAYS`로 변경하거나 실행 중 호스트에서 설정 디렉터리의 `storage.yaml`을 바꾼다. `storage.yaml`을 둔 `/etc/vision-gate`는 컨테이너에서 읽기 전용으로 마운트한다.
 - 저장 용량은 선택한 소스의 **하루 저장 프레임 수 × WebP와 JSON 한 쌍의 평균 크기 × 보관 일수**로 추정한다. 한 프레임의 프롬프트 3개가 모두 성공해도 저장하는 파일은 사진 한 장과 판정 3개를 담은 JSON 하나다. 이전 소스에서 저장한 미만료 기록과 임시 쓰기에 필요한 여유 공간도 고려한다.
 - 송출 중인 채널마다 CPU에서 [송출 속도에 따라](streaming.md#송출-속도와-얼굴-검출) 초당 최대 10회의 YuNet 검출을 수행한다. 송출 중지 시 해당 인코더와 송출용 검출 자원을 해제한다. 검사 대상의 VLM 판정과 저장 사진별 검출은 송출이 없어도 계속한다.
 

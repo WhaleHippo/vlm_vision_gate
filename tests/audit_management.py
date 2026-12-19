@@ -8,12 +8,13 @@ import json
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import tempfile
 import threading
 
 from container import ARCHIVE, SPOOL, docker, instance
-from integration import HOST, ROOT, Model, Player, command, connect, port, read_pair, wait
+from integration import HOST, ROOT, Model, Player, command, connect, port, read_pair, saved_frames, wait
 
 STATE = "/var/lib/vision-gate/config"
 
@@ -99,19 +100,24 @@ def exercise(cid, server, work, ports, observed):
             assert before != player.next_frame()
             assert server.calls == 1
             server.release.set()
-            records = [read_pair(reader, work / "records")]
+            first = read_pair(reader, work / "records")
+            assert issue(a, "audit_add", audit_id="light", prompt="check light")["ok"]
             admission(b, False)
-            records.extend(read_pair(reader, work / "records") for _ in range(2))
-        assert [r["reason"] for r in records] == ["sample-1", "sample-2", "sample-3"]
-        assert [(r["audit_id"], r["revision"]) for r in records] == [
-            ("door_closed", 1), ("path", 1), ("door_closed", 2)]
-        assert len({r["request_id"] for r in records}) == 3
-        assert records[0]["frame_id"] < records[1]["frame_id"] == records[2]["frame_id"]
+            second = read_pair(reader, work / "records")
+        assert first["frame_id"] < second["frame_id"]
+        assert len(first["results"]) == 1 and len(second["results"]) == 3
+        decisions = first["results"] + second["results"]
+        assert [r["reason"] for r in decisions] == ["sample-1", "sample-2", "sample-3", "sample-4"]
+        assert [(r["audit_id"], r["revision"]) for r in decisions] == [
+            ("door_closed", 1), ("path", 1), ("door_closed", 2), ("light", 1)]
+        assert len({r["request_id"] for r in decisions}) == 4
         assert observed[1][0] == "check pathway" and observed[2][0] == winner
-        assert observed[1][1] == observed[2][1] and not server.overlap
+        assert observed[3][0] == "check light"
+        assert observed[1][1] == observed[2][1] == observed[3][1] and not server.overlap
+        assert issue(a, "audit_delete", audit_id="light", revision=1)["ok"]
         assert issue(a, "audit_delete", audit_id="door_closed", revision=2)["ok"]
         empty = issue(b, "audit_delete", audit_id="path", revision=1)
-        assert empty == {"ok": True, "list_version": 6, "audits": []}
+        assert empty == {"ok": True, "list_version": 8, "audits": []}
         issue(a, "audit_queue_clear")
         assert issue(b, "audit_queue_clear") == {"ok": True, "cleared_frames": 0}
         assert command(a, "stop")["ok"]
@@ -119,7 +125,7 @@ def exercise(cid, server, work, ports, observed):
     logs = docker("logs", cid)
     assert "check pathway" not in logs and winner not in logs
     ids = re.findall(r'gate-audit .*?request="([^"]+)" registered', logs)
-    assert ids[0] == records[0]["request_id"] and ids[3] == records[1]["request_id"]
+    assert ids[0] == decisions[0]["request_id"] and ids[3] == decisions[1]["request_id"]
     for key in ids[1:3]:
         assert f'request_id="{key}"' not in logs
 
@@ -131,9 +137,8 @@ def exercise_pause(cid, server, work, ports):
 
     def observe(prompt, image):
         observed.append((prompt, hashlib.sha256(image).digest()))
-        # Model blocks the first call. Hold each of the next two resumed
-        # frames at prompt A until the test releases that frame.
-        if len(observed) in (7, 9):
+        # Hold the first frame at prompt B, then two resumed frames at A.
+        if len(observed) in (2, 7, 9):
             assert allow_frame.acquire(timeout=15)
 
     def registrations():
@@ -172,9 +177,14 @@ def exercise_pause(cid, server, work, ports):
         with contextlib.closing(Player(rtsp)) as player:
             player.play()
             assert player.next_frame() != player.next_frame()
-        assert server.calls == 1 and not any((work / "records").rglob("result.json"))
+        assert server.calls == 1 and not any((work / "records").rglob("*.json"))
         server.release.set()
-        records = [read_pair(reader, work / "records") for _ in range(6)]
+        wait(lambda: server.calls == 2)
+        # No partial frame may be stored or delivered while B is pending.
+        assert not select.select([tcp], [], [], 0.1)[0]
+        assert not any((work / "records").glob("*/*"))
+        allow_frame.release()
+        records = [read_pair(reader, work / "records") for _ in range(3)]
         wait_skipped(cid)
         assert registrations() == first and server.calls == 6
         docker("cp", f"{cid}:{SPOOL}", str(work / "drained"))
@@ -197,7 +207,7 @@ def exercise_pause(cid, server, work, ports):
         admission(a, True)
         assert server.calls == 9
         allow_frame.release()
-        records.extend(read_pair(reader, work / "records") for _ in range(8))
+        records.extend(read_pair(reader, work / "records") for _ in range(4))
         assert command(a, "stop")["ok"]
 
         # Restart the upstream publisher without restarting gate-audit.
@@ -207,6 +217,10 @@ def exercise_pause(cid, server, work, ports):
         wait(lambda: "frame=1 request=null audit_paused" in docker("logs", cid))
         assert issue(a, "audit_list") == change
         assert command(b, "stop", "feed")["ok"]
+        # No duplicate delivery in either the buffered reader or the socket.
+        tcp.settimeout(0.2)
+        with contextlib.suppress(TimeoutError):
+            assert not reader.peek(1)
     docker("stop", "-t", "15", cid)
     accepted = registrations()
     assert len(accepted) == 7 and server.calls == 14 and not server.overlap
@@ -221,13 +235,15 @@ def exercise_pause(cid, server, work, ports):
     assert len({digest for _, digest in observed}) == 7
     assert [prompt for prompt, _ in observed] == ["check A", "check B"] * 6 + ["updated A", "check B"]
     assert all(prompt not in logs for prompt, _ in observed)
-    assert len(list((work / "records").rglob("result.json"))) == 14
+    saved = saved_frames(work / "records")
+    assert len(saved) == len(records) == 7
     for i, (session, frame, request) in enumerate(accepted):
         assert observed[2 * i][1] == observed[2 * i + 1][1]
+        assert records[i] == saved[session, int(frame)]
+        assert len(records[i]["results"]) == 2
         for j, key in enumerate(("A", "B")):
-            record = records[2 * i + j]
+            record = records[i]["results"][j]
             assert record["reason"] == f"sample-{2 * i + j + 1}"
-            assert record["session_id"] == session and record["frame_id"] == int(frame)
             assert record["audit_id"] == key
             assert record["revision"] == (2 if i == 6 and j == 0 else 1)
             assert record["request_id"] == (request if j == 0 else request + "-2")
@@ -258,7 +274,7 @@ def check(image, video, model, work, server):
         docker("start", cid)
         with wait(lambda: connect(ports[0])) as client:
             wait(lambda: "state=ready" in docker("logs", cid))
-            assert issue(client, "audit_list") == {"ok": True, "list_version": 6, "audits": []}
+            assert issue(client, "audit_list") == {"ok": True, "list_version": 8, "audits": []}
             assert server.calls == previous
             added = issue(client, "audit_add", audit_id="path", prompt="new pathway")
             assert added["audits"] == [{"audit_id": "path", "revision": 2}]

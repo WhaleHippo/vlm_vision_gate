@@ -17,17 +17,6 @@ use std::{
 };
 
 pub const MAX_PACKET: usize = 64 * 1024;
-/// A complete infer_result may already occupy MAX_PACKET bytes. The store
-/// request also carries the frame layout, bounded IDs and revision, including
-/// up to 384 bytes for a fully escaped 64-byte audit ID.
-pub const MAX_STORE_PACKET: usize = MAX_PACKET + 1024;
-
-fn check_size(msg: &Value, len: usize) -> io::Result<()> {
-    if len > MAX_STORE_PACKET || (len > MAX_PACKET && msg["type"] != "store") {
-        return Err(invalid("packet too long"));
-    }
-    Ok(())
-}
 
 #[derive(Debug)]
 pub struct Packet {
@@ -152,7 +141,9 @@ impl Socket {
             fds.push(b.file.as_fd());
         }
         let json = serde_json::to_vec(&msg)?;
-        check_size(&msg, json.len())?;
+        if json.len() > MAX_PACKET {
+            return Err(invalid("packet too long"));
+        }
         self.send_raw(&json, &fds)
     }
 
@@ -177,7 +168,7 @@ impl Socket {
     }
 
     pub fn recv(&self) -> io::Result<Packet> {
-        let mut bytes = vec![0; MAX_STORE_PACKET];
+        let mut bytes = vec![0; MAX_PACKET];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         // Linux may interrupt a timed receive when a suspended worker
@@ -208,7 +199,6 @@ impl Socket {
         }
         let msg: Value =
             serde_json::from_slice(&bytes[..result.bytes]).map_err(|_| invalid("invalid JSON"))?;
-        check_size(&msg, result.bytes)?;
         let roles = validate(&msg)?;
         let buffers = (|| {
             if roles.len() != fds.len() {
@@ -240,11 +230,41 @@ impl Socket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Role::*, image, matches_response};
+    use crate::{MAX_AUDITS, MAX_RESULTS_BYTES, Role::*, image, matches_response};
     fn frame() -> Value {
         let mut msg = image(2, 2, 8);
-        msg.as_object_mut().unwrap().extend(json!({"version":1,"type":"frame","source_id":"front","session_id":"s7","frame_id":42,"pts_ns":null}).as_object().unwrap().clone());
+        let header = json!({
+            "version":1, "type":"frame", "source_id":"front", "session_id":"s7",
+            "frame_id":42, "pts_ns":null, "received_at_unix_ms":1797639332123_u64
+        });
+        msg.as_object_mut()
+            .unwrap()
+            .extend(header.as_object().unwrap().clone());
         msg
+    }
+
+    fn store(size: usize) -> Value {
+        let mut msg = frame();
+        msg["type"] = json!("store");
+        msg["request_id"] = json!("req");
+        msg["results_bytes"] = json!(size);
+        msg
+    }
+
+    #[test]
+    fn require_frame_receipt_time() {
+        let mut enqueue = frame();
+        enqueue["type"] = json!("enqueue");
+        enqueue["selected_ns"] = json!(42);
+        for mut msg in [frame(), enqueue, store(100)] {
+            assert!(validate(&msg).is_ok());
+            msg.as_object_mut().unwrap().remove("received_at_unix_ms");
+            assert!(validate(&msg).is_err());
+            for invalid in [json!(-1), json!(0.5), json!(null), json!("42")] {
+                msg["received_at_unix_ms"] = invalid;
+                assert!(validate(&msg).is_err());
+            }
+        }
     }
 
     #[test]
@@ -287,20 +307,133 @@ mod tests {
     }
 
     #[test]
-    fn only_store_may_use_the_extra_metadata_space() -> io::Result<()> {
+    fn large_result_list_uses_second_sealed_fd() -> io::Result<()> {
         let (a, b) = Socket::pair()?;
-        let mut msg = frame();
+        let records: Vec<_> = (1..=MAX_AUDITS)
+            .map(|i| {
+                let id = if i == 1 {
+                    "req".to_owned()
+                } else {
+                    format!("req-{i}")
+                };
+                json!({"request_id":id, "audit_id":format!("prompt-{i}"), "revision":1,
+                   "status":"ok", "verdict":"pass", "reason":"가".repeat(21000)})
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&records)?;
+        assert!(bytes.len() > MAX_PACKET);
+        let msg = store(bytes.len());
         let original = Buffer::new(&msg, Original, &[7; 16])?;
-        msg["type"] = json!("store");
-        msg["request_id"] = json!("r");
-        msg["reason"] = json!("");
-        let len = MAX_STORE_PACKET - serde_json::to_vec(&msg)?.len();
-        msg["reason"] = json!("x".repeat(len));
-        a.send(&msg, &[&original])?;
-        assert_eq!(b.recv()?.msg, msg);
-        msg["reason"] = json!("x".repeat(len + 1));
+        let results = Buffer::new(&msg, Results, &bytes)?;
+        a.send(&msg, &[&original, &results])?;
+        drop((original, results));
+        let p = b.recv()?;
+        assert_eq!(p.msg, msg);
+        assert_eq!(p.buffers[0].bytes(), &[7; 16]);
+        assert_eq!(p.buffers[1].bytes(), bytes);
+        assert!(p.buffers[1].file.set_len(1).is_err());
+        b.send_msg(&response(&p.msg, None))?;
+        assert!(matches_response(&msg, &a.recv()?.msg));
+        Ok(())
+    }
+
+    #[test]
+    fn results_bound_to_frame_registration_and_size() -> io::Result<()> {
+        let mut msg = store(MAX_RESULTS_BYTES);
+        msg["source_id"] = json!("s".repeat(64));
+        msg["session_id"] = json!("9".repeat(64));
+        msg["request_id"] = json!("r".repeat(64));
+        msg["frame_id"] = json!(u64::MAX);
+        let (tag, size) = layout(&msg, Results)?;
+        assert_eq!(size, MAX_RESULTS_BYTES);
+        assert!(tag.len() <= 249);
+        for key in [
+            "source_id",
+            "session_id",
+            "request_id",
+            "frame_id",
+            "results_bytes",
+        ] {
+            let mut other = msg.clone();
+            other[key] = if msg[key].is_string() {
+                json!("other")
+            } else {
+                json!(1)
+            };
+            assert_ne!(layout(&other, Results)?.0, tag);
+        }
+        for invalid in [
+            json!(MAX_RESULTS_BYTES + 1),
+            json!(0),
+            json!(-1),
+            json!(null),
+        ] {
+            msg["results_bytes"] = invalid;
+            assert!(layout(&msg, Results).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_mismatched_store_fds_and_release_mappings() -> io::Result<()> {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        let (a, b) = Socket::pair()?;
+        let bytes = br#"[{"request_id":"req"}]"#;
+        let mut msg = store(bytes.len());
+        msg["session_id"] = json!("store-fd-test");
+        let original = Buffer::new(&msg, Original, &[7; 16])?;
+        let results = Buffer::new(&msg, Results, bytes)?;
+        let unsealed = File::from(memfd_create(
+            results.tag.as_str(),
+            MemfdFlags::ALLOW_SEALING,
+        )?);
+        unsealed.set_len(bytes.len() as u64)?;
+        let mut other = msg.clone();
+        other["request_id"] = json!("other");
+        let unrelated = Buffer::new(&other, Results, bytes)?;
         assert!(a.send(&msg, &[&original]).is_err());
-        a.send_raw(&serde_json::to_vec(&msg)?, &[original.file.as_fd()])?;
+        assert!(a.send(&msg, &[&original, &unrelated]).is_err());
+        let image_fd = original.file.as_fd();
+        let results_fd = results.file.as_fd();
+        for fds in [
+            vec![image_fd],
+            vec![results_fd, image_fd],
+            vec![image_fd, unrelated.file.as_fd()],
+            vec![image_fd, unsealed.as_fd()],
+        ] {
+            a.send_raw(&serde_json::to_vec(&msg)?, &fds)?;
+            assert!(b.recv().is_err());
+            let reply = a.recv()?.msg;
+            assert!(matches_response(&msg, &reply));
+            assert_eq!(reply["error"], "invalid_buffer");
+        }
+        drop((original, results, unrelated, unsealed));
+        assert!(!std::fs::read_to_string("/proc/self/maps")?.contains("store-fd-test"));
+        assert!(!std::fs::read_dir("/proc/self/fd")?.flatten().any(|p| {
+            std::fs::read_link(p.path())
+                .is_ok_and(|x| x.to_string_lossy().contains("store-fd-test"))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn packet_limit_is_independent_of_external_results() -> io::Result<()> {
+        let (a, b) = Socket::pair()?;
+        let bytes = br#"[{"request_id":"req"}]"#;
+        let mut msg = store(bytes.len());
+        let original = Buffer::new(&msg, Original, &[7; 16])?;
+        let results = Buffer::new(&msg, Results, bytes)?;
+        msg["extra"] = json!("");
+        let len = MAX_PACKET - serde_json::to_vec(&msg)?.len();
+        msg["extra"] = json!("x".repeat(len));
+        a.send(&msg, &[&original, &results])?;
+        assert_eq!(b.recv()?.msg, msg);
+        msg["extra"] = json!("x".repeat(len + 1));
+        assert!(a.send(&msg, &[&original, &results]).is_err());
+        a.send_raw(
+            &serde_json::to_vec(&msg)?,
+            &[original.file.as_fd(), results.file.as_fd()],
+        )?;
         assert!(b.recv().is_err());
 
         let mut reply =

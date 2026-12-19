@@ -14,7 +14,7 @@
 | `gate-supervisor` | `audit_command`로 `management_id`와 `audit` 명령 수신 | 같은 `management_id`의 `audit_command_result`로 적용 결과 통지 |
 | `gate-filter` | `enqueue`로 프레임 수신 시각 `received_at_unix_ms`, 같은 프레임의 원본과 판정용 이미지 수신 | `enqueue_result`로 [등록 성공 또는 거부](../../docs/ipc.md#판정-큐-등록-확인) 통지. 성공 시 첫 호출의 `request_id`와 해당 프레임에 고정한 목록의 `list_version` 포함 |
 | `gate-vlm-client` | `infer_started`로 HTTP 시작 통지, `infer_result`로 모델 답변 문자열 또는 오류 수신 | `infer`로 판정용 이미지 한 장, 등록 시점의 프롬프트 하나와 응답 제한 시간 전달 |
-| `gate-storage` | `store_result`로 저장 성공 또는 실패 수신 | [`store`](../../docs/ipc.md#프레임-단위-저장을-위한-ipc-변경안)로 프레임 수신 시각, 입력 해상도 원본 FD와 검증한 판정 목록 FD 전달 |
+| `gate-storage` | `store_result`로 저장 성공 또는 실패 수신 | [`store`](../../docs/ipc.md#프레임-단위-저장을-위한-ipc)로 수신 시각 `received_at_unix_ms`, 판정 목록의 길이 `results_bytes`, 입력 해상도 원본 FD와 판정 목록 FD 전달 |
 
 ## 프롬프트 목록
 
@@ -37,7 +37,7 @@
 4. 프레임 하나의 모든 항목을 순서대로 한 번씩 호출하고 다음 프레임으로 넘어간다. 첫 호출은 등록 응답의 `request_id`를 사용하고 두 번째부터 해당 ID에 `-2`, `-3` 등을 붙인다. 동시에 한 건만 호출한다. [호출별 기본 30초 기한](../../docs/ipc.md#버퍼-수명과-지연-처리)은 HTTP 시작부터 계산하며 큐 대기와 이미지 인코딩 시간을 제외한다. 입력 종료·세션 변경 시에도 등록 순서와 원래 식별자를 유지한다.
 5. [판정 응답 규격](../../docs/audit.md#판정-응답-규격)에 따라 JSON 객체 하나에 `verdict`와 비어 있지 않은 `reason`만 허용한다. 사유가 있는 `pass`, `fail`, `unknown`은 모두 유효하다. 두 필드에 해당 호출의 `request_id`, `audit_id`, `revision`, `status: "ok"`를 붙여 [`results` 배열](../../docs/audit.md#결과-예시)에 호출 순서대로 넣는다.
 6. 한 프레임의 모든 호출이 끝났을 때 `results`가 비어 있으면 저장과 전송을 생략한다. 유효한 판정이 있으면 결과 목록과 원본 한 장을 한 번만 저장소에 넘긴다. 메모리 대기와 임시 파일 복원을 거쳐도 [날짜 폴더와 파일명](../../docs/storage.md#저장-단위)의 한국시간(KST) 기준이 되는 `received_at_unix_ms`를 그대로 전달한다. 저장 응답을 기다리지 않고 다음 프레임을 처리한다.
-7. 한 프레임의 모든 판정과 저장 요청에 같은 읽기 전용 이미지 한 쌍을 사용한다. 각 요청에 필요한 FD만 전달하고 처리 완료 또는 취소 시 보유한 [FD와 매핑](../../docs/ipc.md#버퍼-수명과-지연-처리)을 해제한다.
+7. `infer`에는 판정용 이미지 FD만 전달한다. `store`는 원본 FD와 UTF-8 JSON 배열을 담은 `Role::Results` FD를 차례로 한 패킷에 실어 보낸다. 직렬화한 배열은 최대 3 MiB다. 저장 응답을 기다리는 요청은 원본과 배열을 합해 [8프레임·128 MiB](../../docs/ipc.md#버퍼-수명과-지연-처리)까지 허용한다. 송신 후 또는 취소 시 보유한 FD와 매핑을 해제한다.
 
 ## 대기 큐 비우기
 

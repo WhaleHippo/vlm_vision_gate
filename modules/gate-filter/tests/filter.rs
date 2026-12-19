@@ -9,6 +9,7 @@ use std::{
 };
 
 const LIMIT: Duration = Duration::from_secs(2);
+const RECEIVED_MS: u64 = 1_797_605_999_990;
 
 struct Harness {
     child: Child,
@@ -72,6 +73,7 @@ impl Harness {
         let mut msg = image(w, h, stride);
         msg.as_object_mut().unwrap().extend(
             json!({"type":"frame","source_id":source,
+            "received_at_unix_ms": RECEIVED_MS + id,
             "session_id":session.to_string(), "frame_id":id,"pts_ns":-2})
             .as_object()
             .unwrap()
@@ -109,6 +111,7 @@ impl Harness {
         assert_eq!(p.msg["source_id"], self.source);
         assert_eq!(p.msg["frame_id"], id);
         assert_eq!(p.msg["pts_ns"], -2);
+        assert_eq!(p.msg["received_at_unix_ms"], RECEIVED_MS + id);
         (s, p)
     }
 

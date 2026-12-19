@@ -8,10 +8,14 @@ use std::{
     os::fd::AsRawFd,
 };
 
+/// Maximum size of a frame's serialized result list and its final JSON record.
+pub const MAX_RESULTS_BYTES: usize = 3 * 1024 * 1024;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Role {
     Original,
     Inference,
+    Results,
 }
 
 /// The five layout fields to put on the packet or in an enqueue sub-object.
@@ -28,7 +32,7 @@ fn dimension(msg: &Value, name: &str) -> io::Result<usize> {
         .ok_or_else(|| invalid("invalid dimensions"))
 }
 
-pub(crate) fn layout(msg: &Value, role: Role) -> io::Result<(String, usize)> {
+fn image_layout(msg: &Value, role: Role) -> io::Result<(usize, usize, usize, usize)> {
     let desc = match (&msg["type"], role) {
         (v, Role::Original) if v == "enqueue" => &msg["original"],
         (v, Role::Inference) if v == "enqueue" => &msg["inference"],
@@ -45,7 +49,11 @@ pub(crate) fn layout(msg: &Value, role: Role) -> io::Result<(String, usize)> {
     {
         return Err(invalid("invalid RGB8 layout"));
     }
-    // Bind identity, role and geometry to the immutable FD, even for same-size pairs.
+    Ok((w, h, stride, size))
+}
+
+pub(crate) fn layout(msg: &Value, role: Role) -> io::Result<(String, usize)> {
+    // Bind identity, role and layout to the immutable FD, even for same-size pairs.
     let source = msg["source_id"]
         .as_str()
         .ok_or_else(|| invalid("source_id"))?;
@@ -55,11 +63,30 @@ pub(crate) fn layout(msg: &Value, role: Role) -> io::Result<(String, usize)> {
     let frame = msg["frame_id"]
         .as_u64()
         .ok_or_else(|| invalid("frame_id"))?;
-    let tag = format!(
-        "vg:{role:?}:{}:{source}:{}:{session}:{frame}:{w}:{h}:{stride}",
-        source.len(),
-        session.len()
-    );
+    let (source_len, session_len) = (source.len(), session.len());
+    let (tag, size) = match role {
+        Role::Results => {
+            let size = msg["results_bytes"]
+                .as_u64()
+                .filter(|n| (1..=MAX_RESULTS_BYTES as u64).contains(n))
+                .ok_or_else(|| invalid("invalid results_bytes"))? as usize;
+            let request = msg["request_id"]
+                .as_str()
+                .filter(|id| msg["type"] == "store" && !id.trim().is_empty())
+                .ok_or_else(|| invalid("missing store request_id"))?;
+            let tag = format!(
+                "vg:{role:?}:{source_len}:{source}:{session_len}:{session}:{frame}:{size}:{request}"
+            );
+            (tag, size)
+        }
+        Role::Original | Role::Inference => {
+            let (w, h, stride, size) = image_layout(msg, role)?;
+            let tag = format!(
+                "vg:{role:?}:{source_len}:{source}:{session_len}:{session}:{frame}:{w}:{h}:{stride}"
+            );
+            (tag, size)
+        }
+    };
     if tag.len() > 249 || tag.contains(['/', '\0']) {
         return Err(invalid("invalid buffer identifier"));
     }
@@ -79,16 +106,16 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn new(msg: &Value, role: Role, pixels: &[u8]) -> io::Result<Self> {
+    pub fn new(msg: &Value, role: Role, bytes: &[u8]) -> io::Result<Self> {
         let (tag, size) = layout(msg, role)?;
-        if size != pixels.len() {
-            return Err(invalid("pixel length"));
+        if size != bytes.len() {
+            return Err(invalid("buffer length"));
         }
         let mut file = File::from(fs::memfd_create(
             tag.as_str(),
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )?);
-        file.write_all(pixels)?;
+        file.write_all(bytes)?;
         fs::fcntl_add_seals(&file, SEALS)?;
         Self::open(file, tag, size)
     }

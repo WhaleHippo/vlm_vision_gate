@@ -255,6 +255,7 @@ mod tests {
         msg["session_id"] = json!("1");
         msg["frame_id"] = json!(1);
         msg["pts_ns"] = Value::Null;
+        msg["received_at_unix_ms"] = json!(1_797_639_332_123u64);
         let size = 36 << 20;
         let original = Buffer::new(&msg, Role::Original, &vec![0; size])?;
         let frame = Arc::new(Frame { msg, original });

@@ -1,20 +1,20 @@
 use crate::{
     delivery::{Delivery, Pair},
-    photo::{ImageInfo, Photo},
+    photo::Photo,
+    record::{Frame, Record},
 };
-use gate_ipc::{MAX_STORE_PACKET, monotonic_ns};
+use gate_ipc::MAX_RESULTS_BYTES;
 use rustix::{
     fs::{self, AtFlags, Dir, Mode, OFlags, RenameFlags, ResolveFlags},
     io::Errno,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     env,
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read, Write},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::Mutex,
 };
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -23,51 +23,11 @@ const RESULT: &str = "result.json";
 const WRITING: &str = ".gate-writing-";
 const DELETING: &str = ".gate-deleting-";
 
-#[derive(Deserialize, Serialize)]
-pub struct Decision {
-    source_id: String,
-    session_id: String,
-    request_id: String,
-    frame_id: u64,
-    audit_id: String,
-    revision: u64,
-    status: String,
-    verdict: String,
-    reason: String,
-}
-
-impl Decision {
-    pub fn valid(&self) -> bool {
-        id(&self.source_id)
-            && id(&self.session_id)
-            && id(&self.request_id)
-            && !self.audit_id.trim().is_empty()
-            && self.status == "ok"
-            && matches!(self.verdict.as_str(), "pass" | "fail" | "unknown")
-            && !self.reason.trim().is_empty()
-    }
-}
-
-fn id(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-#[derive(Deserialize, Serialize)]
-struct Record {
-    #[serde(flatten)]
-    decision: Decision,
-    saved_at: String,
-    image: ImageInfo,
-}
-
 pub struct Archive {
     root: PathBuf,
     require_mount: bool,
-    // There is exactly one writer. Recovery must never touch its work in progress.
-    writing: AtomicU64,
+    // Serialize changes to the same namespace, not the whole retention scan.
+    mutation: Mutex<()>,
 }
 
 fn mount_id(dir: &File) -> io::Result<u64> {
@@ -95,7 +55,8 @@ fn open(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
 
 fn subdir(dir: &File, name: &str) -> io::Result<File> {
     match fs::mkdirat(dir, name, Mode::RWXU) {
-        Ok(()) | Err(Errno::EXIST) => (),
+        Ok(()) => dir.sync_all()?,
+        Err(Errno::EXIST) => (),
         Err(e) => return Err(e.into()),
     }
     open(dir, name, OFlags::DIRECTORY)
@@ -105,16 +66,6 @@ fn write_file(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = open(dir, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
     file.write_all(bytes)?;
     file.sync_all()
-}
-
-fn rename(dir: &File, old: &str, new: &str) -> io::Result<()> {
-    Ok(fs::renameat_with(
-        dir,
-        old,
-        dir,
-        new,
-        RenameFlags::NOREPLACE,
-    )?)
 }
 
 fn remove_pending(parent: &File, name: &str, dir: &File) -> io::Result<()> {
@@ -136,23 +87,6 @@ fn storage_error(e: io::Error) -> &'static str {
     }
 }
 
-// A staged directory is only made visible when both files are complete.
-fn write_pair(stage: &File, decision: Decision, photo: Photo) -> Result<Pair, &'static str> {
-    write_file(stage, IMAGE, &photo.webp).map_err(storage_error)?;
-    let saved_at = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .map_err(|_| "time_failed")?;
-    let record = Record {
-        decision,
-        saved_at,
-        image: photo.info,
-    };
-    let json = serde_json::to_vec(&record).map_err(|_| "json_failed")?;
-    write_file(stage, RESULT, &json).map_err(storage_error)?;
-    stage.sync_all().map_err(storage_error)?;
-    Ok(Pair::new(json, photo.webp))
-}
-
 impl Archive {
     pub fn from_env() -> Self {
         let test = env::var_os("GATE_TEST_STORAGE_DIR");
@@ -163,7 +97,7 @@ impl Archive {
         Self {
             root: root.into(),
             require_mount,
-            writing: AtomicU64::new(0),
+            mutation: Mutex::new(()),
         }
     }
 
@@ -193,33 +127,44 @@ impl Archive {
     pub fn save(
         &self,
         root: &File,
-        decision: Decision,
+        frame: Frame,
         photo: Photo,
         delivery: &Delivery,
     ) -> Result<(), &'static str> {
-        let source = subdir(root, &decision.source_id).map_err(storage_error)?;
-        let session = subdir(&source, &decision.session_id).map_err(storage_error)?;
-        let number = monotonic_ns();
-        let name = format!("{WRITING}{number}");
-        self.writing.store(number, Ordering::SeqCst);
+        let (date, base) = frame.path().ok_or("time_failed")?;
+        let _lock = self.mutation.lock().unwrap();
+        let dir = subdir(root, &date).map_err(storage_error)?;
+        let stem = available(&dir, &base).map_err(storage_error)?;
+        let marker = format!("{WRITING}{stem}");
+        let stage = create_stage(&dir, &marker).map_err(storage_error)?;
+
+        // Keep the staged links until both final names exist. Recovery can
+        // then prove which WebP belongs to a write that stopped before JSON.
         let result = (|| {
-            fs::mkdirat(&session, &name, Mode::RWXU).map_err(|e| storage_error(e.into()))?;
-            let stage = open(&session, &name, OFlags::DIRECTORY).map_err(storage_error)?;
-            let request = decision.request_id.clone();
-            let result = write_pair(&stage, decision, photo).and_then(|pair| {
-                delivery
-                    .commit(pair, || rename(&session, &name, &request))
-                    .map_err(storage_error)
-            });
-            if result.is_err() {
-                let _ = remove_pending(&session, &name, &stage);
-            } else if let Err(e) = session.sync_all() {
-                // Already published. Never repeat a committed request.
-                eprintln!("gate-storage directory_sync_failed kind={:?}", e.kind());
-            }
-            result
+            write_file(&stage, IMAGE, &photo.webp).map_err(storage_error)?;
+            let json = frame.encode(photo.info)?;
+            write_file(&stage, RESULT, &json).map_err(storage_error)?;
+            stage.sync_all().map_err(storage_error)?;
+            link(&stage, IMAGE, &dir, &format!("{stem}.webp")).map_err(storage_error)?;
+            dir.sync_all().map_err(storage_error)?;
+            delivery
+                .commit(Pair::new(json, photo.webp), || {
+                    link(&stage, RESULT, &dir, &format!("{stem}.json"))
+                })
+                .map_err(storage_error)
         })();
-        self.writing.store(0, Ordering::SeqCst);
+
+        // Once published, the pair is complete even if syncing the directory
+        // fails. Leave the marker for recovery in that case.
+        let cleanup = if result.is_err() {
+            rollback_photo(&dir, &stage, &stem)
+        } else {
+            dir.sync_all()
+        }
+        .and_then(|_| remove_pending(&dir, &marker, &stage));
+        if let Err(e) = cleanup {
+            eprintln!("gate-storage cleanup_failed kind={:?}", e.kind());
+        }
         result
     }
 
@@ -229,198 +174,420 @@ impl Archive {
         retention: Option<Duration>,
         now: OffsetDateTime,
     ) -> io::Result<()> {
-        directories(root, |source_id, source| {
-            directories(source, |session_id, session| {
-                for entry in Dir::read_from(session)? {
-                    let entry = entry?;
-                    let Ok(name) = entry.file_name().to_str() else {
+        for entry in Dir::read_from(root)? {
+            let entry = entry?;
+            let Ok(day) = entry.file_name().to_str() else {
+                continue;
+            };
+            if day.len() != 10
+                || OffsetDateTime::parse(&format!("{day}T00:00:00Z"), &Rfc3339).is_err()
+            {
+                continue;
+            }
+            let Ok(dir) = open(root, day, OFlags::DIRECTORY) else {
+                continue;
+            };
+            let mut cleaned = false;
+            for file in Dir::read_from(&dir)? {
+                let file = file?;
+                let Ok(name) = file.file_name().to_str() else {
+                    continue;
+                };
+                let result = if let Some(stem) =
+                    name.strip_prefix(WRITING).filter(|s| valid_stem(s))
+                {
+                    let _lock = self.mutation.lock().unwrap();
+                    recover_write(&dir, name, stem)
+                } else if let Some((photo_id, stem)) = name
+                    .strip_prefix(DELETING)
+                    .and_then(|v| v.split_once('_'))
+                    .filter(|(id, s)| valid_file_id(id) && valid_stem(s))
+                {
+                    let Some((record, _)) = read_record(&dir, name) else {
                         continue;
                     };
-                    let staged = name
-                        .strip_prefix(WRITING)
-                        .and_then(|n| n.parse::<u64>().ok());
-                    let deleting = name.strip_prefix(DELETING).is_some_and(id);
-                    if staged.is_none() && !deleting && !id(name) {
+                    if !record.matches(day, stem) {
                         continue;
                     }
-                    // Check before opening. An FD opened before rename would still
-                    // address the final directory once the writer cleared its marker.
-                    if let Some(n) = staged
-                        && self.writing.load(Ordering::SeqCst) == n
+                    let _lock = self.mutation.lock().unwrap();
+                    finish_delete(&dir, name, stem, photo_id)
+                } else if let (Some(stem), Some(period)) = (name.strip_suffix(".json"), retention) {
+                    if !valid_stem(stem) {
+                        continue;
+                    }
+                    let Some((record, identity)) = read_record(&dir, name) else {
+                        continue;
+                    };
+                    if !record.matches(day, stem)
+                        || !OffsetDateTime::parse(&record.saved_at, &Rfc3339)
+                            .is_ok_and(|t| now - t >= period)
                     {
                         continue;
                     }
-                    let Ok(dir) = open(session, name, OFlags::DIRECTORY) else {
-                        continue;
-                    };
-                    let pending = staged.is_some() || deleting;
-                    if !pending && !expired(&dir, (source_id, session_id, name), retention, now) {
-                        continue;
-                    }
-                    if let Err(e) = cleanup(session, name, &dir, pending) {
-                        eprintln!("gate-storage cleanup_failed kind={:?}", e.kind());
-                    }
+                    let _lock = self.mutation.lock().unwrap();
+                    expire(&dir, stem, &identity)
+                } else {
+                    continue;
+                };
+                match result {
+                    Ok(()) => cleaned = true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => eprintln!("gate-storage cleanup_failed kind={:?}", e.kind()),
                 }
-                Ok(())
-            })
-        })
+            }
+            if cleaned {
+                let _lock = self.mutation.lock().unwrap();
+                // rmdir succeeds only if no other record or unrelated entry remains.
+                match fs::unlinkat(root, day, AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(Errno::NOTEMPTY | Errno::NOENT) => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-fn directories(
-    parent: &File,
-    mut visit: impl FnMut(&str, &File) -> io::Result<()>,
-) -> io::Result<()> {
-    for entry in Dir::read_from(parent)? {
-        let entry = entry?;
-        if let Ok(name) = entry.file_name().to_str()
-            && id(name)
-            && let Ok(dir) = open(parent, name, OFlags::DIRECTORY)
-        {
-            visit(name, &dir)?;
+fn link(from: &File, old: &str, to: &File, new: &str) -> io::Result<()> {
+    Ok(fs::linkat(from, old, to, new, AtFlags::empty())?)
+}
+
+fn create_stage(dir: &File, marker: &str) -> io::Result<File> {
+    fs::mkdirat(dir, marker, Mode::RWXU)?;
+    open(dir, marker, OFlags::DIRECTORY)
+}
+
+fn available(dir: &File, base: &str) -> io::Result<String> {
+    for index in 0u64.. {
+        let stem = if index == 0 {
+            base.to_owned()
+        } else {
+            format!("{base}~{index}")
+        };
+        let mut free = true;
+        for name in [
+            format!("{stem}.json"),
+            format!("{stem}.webp"),
+            format!("{WRITING}{stem}"),
+        ] {
+            match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => (),
+                Ok(_) => {
+                    free = false;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
+        if free {
+            return Ok(stem);
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+// Only interpret transaction markers and records in the generated namespace.
+fn valid_stem(stem: &str) -> bool {
+    let base = match stem.split_once('~') {
+        Some((base, suffix))
+            if suffix
+                .parse::<u64>()
+                .is_ok_and(|n| n > 0 && n.to_string() == suffix) =>
+        {
+            base
+        }
+        Some(_) => return false,
+        None => stem,
+    };
+    let Some((clock, key)) = base.split_once('_') else {
+        return false;
+    };
+    let Some((source, frame)) = key.rsplit_once('_') else {
+        return false;
+    };
+    clock.len() == 12
+        && clock.bytes().enumerate().all(|(i, b)| match i {
+            2 | 5 => b == b'-',
+            8 => b == b'.',
+            _ => b.is_ascii_digit(),
+        })
+        && (1..=64).contains(&source.len())
+        && source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && frame.parse::<u64>().is_ok_and(|n| n.to_string() == frame)
+}
+
+fn read_record(dir: &File, name: &str) -> Option<(Record, Metadata)> {
+    let file = open(dir, name, OFlags::RDONLY | OFlags::NONBLOCK).ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() > MAX_RESULTS_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RESULTS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != info.len() {
+        return None;
+    }
+    Some((serde_json::from_slice(&bytes).ok()?, info))
+}
+
+fn regular(dir: &File, name: &str) -> io::Result<Option<Metadata>> {
+    match open(dir, name, OFlags::PATH) {
+        Ok(file) => {
+            let info = file.metadata()?;
+            if !info.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some(info))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn linked(dir: &File, name: &str, stage: &File, tmp: &str) -> io::Result<bool> {
+    let Some(a) = regular(stage, tmp)? else {
+        return Ok(false);
+    };
+    let Some(b) = regular(dir, name)? else {
+        return Ok(false);
+    };
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+fn rollback_photo(dir: &File, stage: &File, stem: &str) -> io::Result<()> {
+    let webp = format!("{stem}.webp");
+    if linked(dir, &webp, stage, IMAGE)? {
+        fs::unlinkat(dir, webp, AtFlags::empty())?;
     }
     Ok(())
 }
 
-fn expired(
-    dir: &File,
-    key: (&str, &str, &str),
-    retention: Option<Duration>,
-    now: OffsetDateTime,
-) -> bool {
-    let Some(retention) = retention else {
-        return false;
-    };
-    let Some(record) = read_record(dir) else {
-        return false;
-    };
-    let d = &record.decision;
-    let path = (
-        d.source_id.as_str(),
-        d.session_id.as_str(),
-        d.request_id.as_str(),
-    );
-    d.valid()
-        && key == path
-        && OffsetDateTime::parse(&record.saved_at, &Rfc3339)
-            .is_ok_and(|saved| now - saved >= retention)
+// Reuse the expired JSON as the delete marker. Reclaiming space does not
+// require allocating a staging directory or a new inode on a full disk.
+fn file_id(info: &Metadata) -> String {
+    format!("{}.{}.{}", info.ino(), info.ctime(), info.ctime_nsec())
 }
 
-fn read_record(dir: &File) -> Option<Record> {
-    let file = open(dir, RESULT, OFlags::RDONLY | OFlags::NONBLOCK).ok()?;
-    let info = file.metadata().ok()?;
-    // Include saved_at and image metadata appended to a full store request.
-    let limit = (MAX_STORE_PACKET + 1024) as u64;
-    if !info.is_file() || info.len() > limit {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).ok()?;
-    serde_json::from_slice(&bytes).ok()
+fn valid_file_id(value: &str) -> bool {
+    let mut parts = value.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(ino), Some(sec), Some(ns), None)
+            if ino.parse::<u64>().is_ok()
+                && sec.parse::<i64>().is_ok()
+                && ns.parse::<u32>().is_ok_and(|n| n < 1_000_000_000)
+    )
 }
 
-fn cleanup(session: &File, name: &str, dir: &File, pending: bool) -> io::Result<()> {
-    if !only_pair_files(dir, !pending)? {
+fn expire(dir: &File, stem: &str, identity: &Metadata) -> io::Result<()> {
+    let json = format!("{stem}.json");
+    let Some(photo) = regular(dir, &format!("{stem}.webp"))? else {
+        return Ok(());
+    };
+    if photo.len() == 0
+        || regular(dir, &json)?.is_none_or(|info| file_id(&info) != file_id(identity))
+    {
         return Ok(());
     }
-    if pending {
-        return remove_pending(session, name, dir);
-    }
-    let marker = format!("{DELETING}{name}");
-    rename(session, name, &marker)?;
-    remove_pending(session, &marker, dir)
+    let photo_id = file_id(&photo);
+    let marker = format!("{DELETING}{photo_id}_{stem}");
+    fs::renameat_with(dir, json, dir, marker.as_str(), RenameFlags::NOREPLACE)?;
+    dir.sync_all()?;
+    finish_delete(dir, &marker, stem, &photo_id)
 }
 
-fn only_pair_files(dir: &File, complete: bool) -> io::Result<bool> {
-    let mut files = 0;
-    for entry in Dir::read_from(dir)? {
+fn finish_delete(dir: &File, marker: &str, stem: &str, photo_id: &str) -> io::Result<()> {
+    let webp = format!("{stem}.webp");
+    if let Some(photo) = regular(dir, &webp)?
+        && file_id(&photo) == photo_id
+        && regular(dir, &format!("{stem}.json"))?.is_none()
+    {
+        fs::unlinkat(dir, webp, AtFlags::empty())?;
+    }
+    fs::unlinkat(dir, marker, AtFlags::empty())?;
+    Ok(())
+}
+
+fn recover_write(dir: &File, marker: &str, stem: &str) -> io::Result<()> {
+    let stage = open(dir, marker, OFlags::DIRECTORY)?;
+    for entry in Dir::read_from(&stage)? {
         let entry = entry?;
         match entry.file_name().to_str() {
             Ok("." | "..") => (),
             Ok(name @ (RESULT | IMAGE)) => {
-                let file = open(dir, name, OFlags::PATH)?;
-                let info = file.metadata()?;
-                if !info.is_file() || (complete && info.len() == 0) {
-                    return Ok(false);
-                }
-                files += 1;
+                regular(&stage, name)?;
             }
-            _ => return Ok(false),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
         }
     }
-    Ok(!complete || files == 2)
+    if !linked(dir, &format!("{stem}.json"), &stage, RESULT)? {
+        rollback_photo(dir, &stage, stem)?;
+    }
+    remove_pending(dir, marker, &stage)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, os::unix::fs::symlink};
 
-    #[test]
-    fn exact_expiration_and_interrupted_operations() {
+    const DATE: &str = "2026-12-19";
+
+    fn fixture() -> (Archive, File, PathBuf) {
         let root = env::temp_dir().join(format!(
             "vg-retention-{}-{}",
             std::process::id(),
-            monotonic_ns()
+            gate_ipc::monotonic_ns()
         ));
-        let session = root.join("front/s7");
-        fs::create_dir_all(&session).unwrap();
+        let day = root.join(DATE);
+        fs::create_dir_all(&day).unwrap();
         let archive = Archive {
-            root: root.clone(),
+            root,
             require_mount: false,
-            writing: AtomicU64::new(7),
+            mutation: Mutex::new(()),
         };
         let dir = archive.root().unwrap();
-        let saved = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        (archive, dir, day)
+    }
+
+    fn stem(n: u64) -> String {
+        format!("23-59-59.999_front_left_{n}")
+    }
+
+    fn pair(day: &Path, n: u64, saved_at: OffsetDateTime) {
+        let record = serde_json::json!({
+            "source_id":"front_left", "session_id":"123", "frame_id":n,
+            "received_at":"2026-12-19T23:59:59.999+09:00",
+            "saved_at":saved_at.format(&Rfc3339).unwrap(),
+            "results":[{"request_id":format!("r{n}"), "audit_id":"door", "revision":1,
+                "status":"ok", "verdict":"fail", "reason":"open"}],
+            "image":{"width":2,"height":2,"face_status":"no_face"}
+        });
+        fs::write(day.join(format!("{}.json", stem(n))), record.to_string()).unwrap();
+        fs::write(day.join(format!("{}.webp", stem(n))), b"image").unwrap();
+    }
+
+    #[test]
+    fn expiration_uses_saved_at_and_leaves_unrelated_files() {
+        let (archive, root, day) = fixture();
+        let saved = OffsetDateTime::parse("2026-12-19T15:02:00Z", &Rfc3339).unwrap();
         let week = Duration::hours(168);
-        let pair = |name: &str, days: i64| {
-            let path = session.join(name);
-            fs::create_dir(&path).unwrap();
-            let row = serde_json::json!({
-                "source_id": "front", "session_id":"s7", "request_id":name, "frame_id":1,
-                "audit_id":"audit", "revision":1, "status":"ok", "verdict":"fail", "reason":"open",
-                "saved_at": (saved + Duration::days(days)).format(&Rfc3339).unwrap(),
-                "image":{"width":2,"height":2,"face_status":"no_face"}
-            });
-            fs::write(path.join(IMAGE), b"image").unwrap();
-            fs::write(path.join(RESULT), row.to_string()).unwrap();
-            path
-        };
-        let seven = pair("seven", 0);
-        let four = pair("four", 3);
-        let two = pair("two", 5);
-        let unrelated = pair("unrelated", 0);
-        fs::write(unrelated.join("note"), "keep").unwrap();
-        fs::write(session.join("note"), "keep").unwrap();
-        for name in [".gate-writing-7", ".gate-writing-8", ".gate-deleting-old"] {
-            let pending = session.join(name);
-            fs::create_dir(&pending).unwrap();
-            fs::write(pending.join(IMAGE), b"incomplete").unwrap();
+        let now = saved + week;
+        for (id, age) in [(1, 7), (2, 4), (3, 2), (4, 7), (5, 7), (6, 7)] {
+            pair(&day, id, now - Duration::days(age));
         }
-        archive.sweep(&dir, None, saved + week).unwrap();
-        assert!(seven.join(IMAGE).exists());
-        assert!(session.join(".gate-writing-7/image.webp").exists());
-        assert!(!session.join(".gate-writing-8").exists());
-        assert!(!session.join(".gate-deleting-old").exists());
+        let path = |n, ext: &str| day.join(format!("{}.{ext}", stem(n)));
+        // Crossed frame keys, missing images and symlinks never authorize removal.
+        fs::rename(path(4, "json"), path(40, "json")).unwrap();
+        fs::remove_file(path(5, "webp")).unwrap();
+        fs::write(day.join("note"), b"unrelated").unwrap();
+        fs::rename(path(6, "webp"), day.join("other.webp")).unwrap();
+        symlink("other.webp", path(6, "webp")).unwrap();
+        fs::create_dir(archive.root.join("2026-12-20")).unwrap();
+        symlink(&day, archive.root.join("2026-12-21")).unwrap();
+        for (period, when) in [(None, now), (Some(week), now - Duration::NANOSECOND)] {
+            archive.sweep(&root, period, when).unwrap();
+            assert!(path(1, "json").is_file() && path(1, "webp").is_file());
+        }
+        archive.sweep(&root, Some(week), now).unwrap();
+        assert!(!path(1, "json").exists() && !path(1, "webp").exists());
+        assert!(path(2, "json").is_file());
+        archive.sweep(&root, Some(Duration::days(3)), now).unwrap();
+        assert!(!path(2, "json").exists() && !path(2, "webp").exists());
         archive
-            .sweep(&dir, Some(week), saved + week - Duration::NANOSECOND)
+            .sweep(&root, Some(week), now + Duration::days(2))
             .unwrap();
-        assert!(seven.join(RESULT).exists());
-        archive.sweep(&dir, Some(week), saved + week).unwrap();
-        assert!(!seven.exists());
-        assert!(four.join(IMAGE).exists());
-        archive
-            .sweep(&dir, Some(Duration::days(3)), saved + week)
-            .unwrap();
-        assert!(!four.exists());
-        assert!(two.join(IMAGE).exists());
-        archive
-            .sweep(&dir, Some(week), saved + week + Duration::days(2))
-            .unwrap();
-        assert!(two.join(RESULT).exists());
-        assert!(unrelated.join("note").exists());
-        assert!(session.join("note").exists());
-        fs::remove_dir_all(&root).unwrap();
+        assert!(path(3, "json").is_file() && path(3, "webp").is_file());
+        assert!(path(40, "json").is_file() && path(4, "webp").is_file());
+        assert!(path(5, "json").is_file());
+        assert!(path(6, "webp").is_symlink() && path(6, "json").is_file());
+        assert_eq!(fs::read(day.join("other.webp")).unwrap(), b"image");
+        assert_eq!(fs::read(day.join("note")).unwrap(), b"unrelated");
+        assert!(archive.root.join("2026-12-20").is_dir());
+        assert!(archive.root.join("2026-12-21").is_symlink());
+        fs::remove_dir_all(archive.root).unwrap();
+    }
+
+    #[test]
+    fn restart_resolves_both_sides_of_each_publication_boundary() {
+        let (archive, root, day) = fixture();
+        let now = OffsetDateTime::now_utc();
+        let stage = |prefix: &str, n| day.join(format!("{prefix}{}", stem(n)));
+        let photo = |n| day.join(format!("{}.webp", stem(n)));
+        let json = |n| day.join(format!("{}.json", stem(n)));
+        for n in 1..=3 {
+            pair(&day, n, now);
+            let marker = stage(WRITING, n);
+            fs::create_dir(&marker).unwrap();
+            fs::hard_link(photo(n), marker.join(IMAGE)).unwrap();
+            match n {
+                // Stopped before commit, with and without a later replacement.
+                1 | 2 => {
+                    fs::rename(json(n), marker.join(RESULT)).unwrap();
+                    if n == 2 {
+                        fs::remove_file(photo(n)).unwrap();
+                        fs::write(photo(n), b"replacement").unwrap();
+                    }
+                }
+                // Both files committed. Cleanup has not happened.
+                3 => fs::hard_link(json(n), marker.join(RESULT)).unwrap(),
+                _ => unreachable!(),
+            }
+        }
+        // A scanner must not remove a replacement after examining an older record.
+        pair(&day, 4, now);
+        let old = json(4).metadata().unwrap();
+        fs::rename(json(4), day.join("moved")).unwrap();
+        pair(&day, 4, now);
+        let dir = open(&root, DATE, OFlags::DIRECTORY).unwrap();
+        expire(&dir, &stem(4), &old).unwrap();
+
+        // Simulate a restart after hiding the JSON, after removing the WebP,
+        // and after another file has replaced the WebP.
+        for n in 5..=7 {
+            pair(&day, n, now);
+            let key = file_id(&photo(n).metadata().unwrap());
+            let marker = day.join(format!("{DELETING}{key}_{}", stem(n)));
+            fs::rename(json(n), marker).unwrap();
+            if n == 6 {
+                fs::remove_file(photo(n)).unwrap();
+            }
+            if n == 7 {
+                fs::rename(photo(n), day.join("moved.webp")).unwrap();
+                fs::write(photo(n), b"new").unwrap();
+            }
+        }
+        let foreign = stage(WRITING, 6);
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("keep"), b"keep").unwrap();
+        fs::write(foreign.join(IMAGE), b"keep").unwrap();
+        let unrelated = day.join(format!("{DELETING}backup_{}", stem(4)));
+        fs::copy(json(4), &unrelated).unwrap();
+        for _ in 0..2 {
+            archive.sweep(&root, None, now).unwrap();
+            assert!(!photo(1).exists() && !json(1).exists());
+            assert_eq!(fs::read(photo(2)).unwrap(), b"replacement");
+            for n in [3, 4] {
+                assert!(photo(n).exists() && json(n).exists());
+            }
+            assert!(!photo(5).exists() && !json(5).exists());
+            assert!(!photo(6).exists() && !json(6).exists());
+            assert_eq!(fs::read(photo(7)).unwrap(), b"new");
+            assert!(unrelated.is_file());
+            assert!(!fs::read_dir(&day).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                entry.file_name().to_string_lossy().starts_with(DELETING)
+                    && entry.path() != unrelated
+            }));
+            for n in 1..=3 {
+                assert!(!stage(WRITING, n).exists());
+            }
+            assert!(foreign.join("keep").exists() && foreign.join(IMAGE).exists());
+        }
+        fs::remove_dir_all(archive.root).unwrap();
     }
 }

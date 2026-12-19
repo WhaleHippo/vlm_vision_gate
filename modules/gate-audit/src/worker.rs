@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     queue::{Job, Worker},
 };
-use gate_ipc::{Buffer, Socket, matches_response};
+use gate_ipc::{Buffer, MAX_RESULTS_BYTES, Role, Socket, matches_response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -78,18 +78,34 @@ struct Sending {
 struct Storage(Vec<Sending>);
 
 impl Storage {
-    fn submit(&mut self, path: &Path, query: Value, original: &Buffer) -> Result<(), &'static str> {
-        let bytes = original.bytes().len();
-        if self.0.len() >= STORE_ITEMS
-            || self.0.iter().map(|s| s.bytes).sum::<usize>() + bytes > STORE_BYTES
-        {
+    fn submit(
+        &mut self,
+        path: &Path,
+        frame: &Value,
+        original: &Buffer,
+        results: &[Value],
+    ) -> Result<(), &'static str> {
+        if self.0.len() >= STORE_ITEMS {
             return Err("store_queue_full");
         }
+        let encoded = serde_json::to_vec(results).map_err(|_| "store_encode_failed")?;
+        if encoded.len() > MAX_RESULTS_BYTES {
+            return Err("store_results_too_large");
+        }
+        let bytes = original.bytes().len() + encoded.len();
+        if self.0.iter().map(|s| s.bytes).sum::<usize>() + bytes > STORE_BYTES {
+            return Err("store_queue_full");
+        }
+        let mut query = request(frame, "store", "original");
+        query["received_at_unix_ms"] = frame["received_at_unix_ms"].clone();
+        query["results_bytes"] = json!(encoded.len());
+        let results =
+            Buffer::new(&query, Role::Results, &encoded).map_err(|_| "store_buffer_failed")?;
         // A fresh, nonblocking socket bounds handoff even if storage is stuck.
         let socket = Socket::connect(path).map_err(|_| "store_unavailable")?;
         socket
             .set_nonblocking(true)
-            .and_then(|()| socket.send(&query, &[original]))
+            .and_then(|()| socket.send(&query, &[original, &results]))
             .map_err(|_| "store_send_failed")?;
         self.0.push(Sending {
             query,
@@ -126,20 +142,15 @@ impl Storage {
 
 fn infer(
     config: &Config,
-    m: &Value,
+    query: &Value,
     image: &Buffer,
-    prompt: &str,
     storage: &mut Storage,
     stop: &OnceLock<Instant>,
 ) -> Result<Verdict, &'static str> {
-    let mut query = request(m, "infer", "inference");
-    query["prompt"] = json!(prompt);
-    query["timeout_seconds"] = json!(config.timeout.as_secs());
-    query["notify_start"] = json!(true);
     let socket = Socket::connect(&config.routes.vlm_socket).map_err(|_| "infer_unavailable")?;
     socket
         .set_write_timeout(Some(POLL))
-        .and_then(|()| socket.send(&query, &[image]))
+        .and_then(|()| socket.send(query, &[image]))
         .map_err(|_| "infer_send_failed")?;
     let sent = Instant::now();
     let mut started = None;
@@ -169,7 +180,7 @@ fn infer(
                     started = Some(Instant::now());
                 }
             }
-            Ok(p) if matches_response(&query, &p.msg) => {
+            Ok(p) if matches_response(query, &p.msg) => {
                 if start.elapsed() >= watchdog {
                     return Err("infer_timeout");
                 }
@@ -190,7 +201,7 @@ pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
     'frames: while stop.get().is_none() {
         storage.poll();
         let Some(Job {
-            mut msg,
+            msg,
             scripts,
             original,
             inference,
@@ -198,37 +209,49 @@ pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
         else {
             continue;
         };
-        // FD identity is tied to the frame, role and layout. Reuse this one
-        // immutable pair for all calls and let SCM_RIGHTS transfer each copy.
-        let first_id = msg["request_id"].as_str().unwrap().to_owned();
+        // Keep the registration ID for store, even if its first call fails.
+        let first_id = msg["request_id"].as_str().unwrap();
+        let mut query = request(&msg, "infer", "inference");
+        query["timeout_seconds"] = json!(config.timeout.as_secs());
+        query["notify_start"] = json!(true);
+        let mut results = Vec::with_capacity(scripts.len());
         for (index, script) in scripts.iter().enumerate() {
             if stop.get().is_some() {
                 break 'frames;
             }
             if index != 0 {
-                msg["request_id"] = json!(format!("{first_id}-{}", index + 1));
+                query["request_id"] = json!(format!("{first_id}-{}", index + 1));
             }
+            query["prompt"] = json!(script.prompt);
             let start = Instant::now();
-            let answer = infer(config, &msg, &inference, &script.prompt, &mut storage, stop);
+            let answer = infer(config, &query, &inference, &mut storage, stop);
             eprintln!(
                 "gate-audit source={} session={} frame={} request={} elapsed_ms={} {}",
                 msg["source_id"],
                 msg["session_id"],
                 msg["frame_id"],
-                msg["request_id"],
+                query["request_id"],
                 start.elapsed().as_millis(),
                 answer.as_ref().err().copied().unwrap_or("validated")
             );
             let Ok(answer) = answer else { continue };
-            let mut query = request(&msg, "store", "original");
-            query["audit_id"] = json!(script.id);
-            query["revision"] = json!(script.revision);
-            query["status"] = json!("ok");
-            query["verdict"] = json!(answer.verdict);
-            query["reason"] = json!(answer.reason);
-            if let Err(reason) = storage.submit(&config.routes.storage_socket, query, &original) {
-                eprintln!("gate-audit request={} {reason}", msg["request_id"]);
-            }
+            results.push(json!({
+                "request_id": query["request_id"],
+                "audit_id": script.id,
+                "revision": script.revision,
+                "status": "ok",
+                "verdict": answer.verdict,
+                "reason": answer.reason,
+            }));
+        }
+        if stop.get().is_some() {
+            break;
+        }
+        if !results.is_empty()
+            && let Err(reason) =
+                storage.submit(&config.routes.storage_socket, &msg, &original, &results)
+        {
+            eprintln!("gate-audit request={} {reason}", msg["request_id"]);
         }
     }
     drop(jobs);
@@ -249,6 +272,42 @@ pub fn run(config: &Config, jobs: Worker, stop: &OnceLock<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_queue_charges_both_buffers_until_disconnect() {
+        let path = std::env::temp_dir().join(format!(
+            "audit-store-{}-{}",
+            std::process::id(),
+            gate_ipc::monotonic_ns()
+        ));
+        let listener = gate_ipc::Listener::bind(&path).unwrap();
+        let frame = json!({
+            "type":"enqueue", "source_id":"front", "session_id":"7", "frame_id":1,
+            "request_id":"req-1", "pts_ns":null, "received_at_unix_ms":1_797_605_999_999u64,
+            "original":gate_ipc::image(1,1,3)
+        });
+        let original = Buffer::new(&frame, Role::Original, &[1, 2, 3]).unwrap();
+        let rows = [json!({
+            "request_id":"req-1", "audit_id":"A", "revision":1, "status":"ok",
+            "verdict":"unknown", "reason":"가려짐"
+        })];
+        let mut storage = Storage::default();
+        storage.submit(&path, &frame, &original, &rows).unwrap();
+        let socket = listener.accept().unwrap();
+        let packet = socket.recv().unwrap();
+        let bytes = original.bytes().len() + packet.buffers[1].bytes().len();
+        assert_eq!(storage.0[0].bytes, bytes);
+        // Simulate a busy writer with room for the image but one byte too little for both FDs.
+        storage.0[0].bytes = STORE_BYTES - bytes + 1;
+        assert_eq!(
+            storage.submit(&path, &frame, &original, &rows),
+            Err("store_queue_full")
+        );
+        drop(socket);
+        storage.poll();
+        assert!(storage.0.is_empty());
+    }
+
     #[test]
     fn accepts_only_a_single_two_field_json_object() {
         for invalid in [

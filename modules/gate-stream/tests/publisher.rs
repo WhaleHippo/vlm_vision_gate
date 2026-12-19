@@ -82,7 +82,8 @@ impl Fixture {
         let stride = 3 * width as usize + 13;
         let mut msg = image(width, height, stride);
         msg.as_object_mut().unwrap().extend(json!({
-            "type":"frame","source_id":"front","session_id":session.to_string(),"frame_id":id,"pts_ns":pts
+            "type":"frame","source_id":"front","session_id":session.to_string(),"frame_id":id,"pts_ns":pts,
+            "received_at_unix_ms":1_797_639_332_123_u64
         }).as_object().unwrap().clone());
         let mut pixels = vec![99; stride * height as usize];
         for row in pixels.chunks_exact_mut(stride) {

@@ -16,7 +16,7 @@ import time
 
 from audit_management import admission
 from container import ARCHIVE, docker, instance
-from integration import ROOT, Player, check_webp, command, connect, wait
+from integration import ROOT, Player, command, connect, saved_frames, wait
 
 PROMPT = "Describe this public test scene."
 TOKEN = "mock-authorization-value"
@@ -92,7 +92,7 @@ def play():
 
             def recovered():
                 player.next_frame()
-                return any(Path("/case/records").rglob("result.json"))
+                return any(Path("/case/records").glob("????-??-??/[0-9]*.json"))
 
             wait(recovered, 15)
             admission(ctl, True)
@@ -102,9 +102,9 @@ def play():
 
 def verify(log, received, records):
     assert all(secret not in log for secret in [TOKEN, PROMPT, "data:image/"])
-    registered = re.findall(r'gate-audit .*?frame=(\d+) request="([^"]+)" registered', log)
+    registered = re.findall(r'gate-audit .*?session="([^"]+)" frame=(\d+) request="([^"]+)" registered', log)
     calls = re.findall(r'gate-vlm-client .*?request_id="([^"]+)" elapsed_ms=\d+ result=(\w+)', log)
-    assert [key for key, _ in calls] == [key for _, key in registered]
+    assert [key for key, _ in calls] == [key for _, _, key in registered]
     # Resolution or connection failed before the first request reached the server.
     failures = len(calls) - len(received.splitlines())
     assert failures > 0 and all(s in ("http_error", "timeout") for _, s in calls[:failures])
@@ -112,13 +112,12 @@ def verify(log, received, records):
     assert received.splitlines() == [f"request {i+1}" for i in range(len(results))]
     assert results[:3] == ["http_status", "authentication", "timeout"]
     assert len(results) >= 4 and set(results[3:]) == {"ok"}
-    saved = {p.parent.name: p for p in records.rglob("result.json")}
-    assert len(saved) == len(list(records.rglob("image.webp"))) == len(results) - 3
-    for index, (frame, key) in enumerate(registered[failures + 3:], 4):
-        record = json.loads(saved[key].read_bytes())
-        assert record["frame_id"] == int(frame) and record["request_id"] == key
+    saved = saved_frames(records)
+    assert len(saved) == len(results) - 3
+    for index, (session, frame, key) in enumerate(registered[failures + 3:], 4):
+        record, = saved[session, int(frame)]["results"]
+        assert record["request_id"] == key and record["audit_id"] == "scene"
         assert record["reason"] == f"sample-{index}"
-        check_webp(record, saved[key].with_name("image.webp").read_bytes())
 
 
 def exercise(args, network, work, dns, mode):

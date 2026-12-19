@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -203,12 +203,20 @@ fn mp4_playback_two_routes_stall_resubscribe_and_eof() {
     let path = clip(&dir, 27);
     let mut node = Node::start("file", path.to_str().unwrap(), true);
     thread::sleep(Duration::from_millis(180));
+    let now_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let before = now_ms();
     let audit = node.subscribe(&dir, "audit");
     let session = node.state("ready");
     let start = Instant::now();
     let a = frame(&audit, &session);
     assert_eq!(a.msg["frame_id"], 1);
     assert_eq!(a.msg["pts_ns"], 0);
+    assert!((before..=now_ms()).contains(&a.msg["received_at_unix_ms"].as_u64().unwrap()));
     assert_eq!(a.msg["width"], 64);
     assert_eq!(a.msg["height"], 32);
     assert_eq!(a.msg["stride_bytes"], 192);

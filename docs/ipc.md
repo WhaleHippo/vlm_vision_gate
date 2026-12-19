@@ -1,16 +1,16 @@
 # 프로세스 간 통신
 
-이 문서는 한 Linux 컨테이너 안의 **자체 Rust 바이너리 사이**에 적용할 제안이다. 외부 연결은 [송출 제어·MediaMTX 재생](streaming.md)과 [판정 결과·사진 TCP 수신](storage.md#tcp-판정-결과-수신)에서 각각 설명한다. `gate-vlm-client`는 설정한 로컬 또는 외부 HTTP 서버 한 곳의 [OpenAI 호환 API](audit.md#vlm의-openai-호환-api)를 호출한다.
+이 문서는 한 Linux 컨테이너 안의 **자체 Rust 바이너리 사이**에서 쓰는 통신 규격을 설명한다. 외부 연결은 [송출 제어·MediaMTX 재생](streaming.md)과 [판정 결과·사진 TCP 수신](storage.md#tcp-판정-결과-수신)에서 각각 설명한다. `gate-vlm-client`는 설정한 로컬 또는 외부 HTTP 서버 한 곳의 [OpenAI 호환 API](audit.md#vlm의-openai-호환-api)를 호출한다.
 
 ## 통신 방식
 
 - 제어 메시지와 프레임 메타데이터는 [Unix 도메인 소켓](https://man7.org/linux/man-pages/man7/unix.7.html)의 `SOCK_SEQPACKET`으로 보낸다. 패킷 하나에 버전과 종류가 있는 UTF-8 JSON 객체 한 개를 담는다.
-- 프레임 바이트는 [memfd](https://manpages.ubuntu.com/manpages/noble/man2/memfd_create.2.html)에 보관한다. 같은 패킷의 `SCM_RIGHTS`로 파일 디스크립터(FD)를 전달한다. 프로세스마다 FD 번호가 다를 수 있으므로 숫자만 JSON에 넣어 공유하지 않는다.
+- 이미지 바이트와 프레임별 판정 목록은 각각 [memfd](https://manpages.ubuntu.com/manpages/noble/man2/memfd_create.2.html)에 보관한다. 같은 패킷의 `SCM_RIGHTS`로 파일 디스크립터(FD)를 전달한다. 프로세스마다 FD 번호가 다를 수 있으므로 숫자만 JSON에 넣어 공유하지 않는다.
 - 중계용 연결은 요청받은 채널마다 만들고, 검사용 연결은 [기동 시 지정한 한 소스](d315aop.md#판정-소스-지정)에만 만든다. 소켓은 컨테이너 내부 전용 디렉터리에서 관리한다. `gate-supervisor`는 프로세스 상태를 관리하며 프레임 전달은 송수신자가 직접 맡는다.
 
 ## 노드 간 메시지 계약
 
-[각 노드의 SPEC.md](../modules/README.md)는 이 표의 송수신 방향과 결과를 따른다. 기존 통신 방식에 맞춘 **버전 1 설계안**이다. 노드는 상대의 내부 자료형, 큐, 캐시, 파일 경로에 의존하지 않는다. 관리 연결과 프레임 전송 연결을 분리한다.
+[각 노드의 SPEC.md](../modules/README.md)는 이 표의 송수신 방향과 결과를 따른다. 모든 노드는 [버전 1 패킷 규격](#구현된-v1-연결과-필드)을 사용한다. 노드는 상대의 내부 자료형, 큐, 캐시, 파일 경로에 의존하지 않는다. 관리 연결과 프레임 전송 연결을 분리한다.
 
 - `gate-supervisor`는 자식을 실행할 때 노드별 관리 소켓을 연결해 준다. 이 연결로 `configure`와 상태 통지를 주고받는다. 데이터 수신자는 배정받은 내부 소켓 주소에서 요청을 받고 송신자가 직접 연결한다. 결과는 같은 연결로 돌려준다. SSH 터널 등록은 [별도 호스트 연결](streaming.md#ssh-터널-종료-감지안)이다.
 - 모든 패킷에 값이 1인 정수 `version`과 문자열 `type`을 넣는다. 표의 FD 수는 요청 기준이다. 응답과 관리 메시지에는 FD가 없다. 소켓에 쓰기 성공한 시점과 상대가 처리에 성공한 시점을 구분한다.
@@ -34,7 +34,7 @@
 
 ### 프레임과 작업 결과
 
-**프레임 키**는 `source_id`, `session_id`, `frame_id`다. 이미지가 있는 요청에는 키와 [프레임 예시](#프레임-한-장의-예시)의 `pts_ns`를 한 번 넣는다. 이미지 한 장의 픽셀 형식·너비·높이·행 간격·바이트 수는 예시처럼 최상위에 둔다. 이미지 두 장을 보내는 `enqueue`만 `original`, `inference` 객체에 이 다섯 필드를 각각 넣는다. [프레임별 저장 요청](#프레임-단위-저장을-위한-ipc-변경안)의 둘째 FD는 판정 목록을 담는다.
+**프레임 키**는 `source_id`, `session_id`, `frame_id`다. 이미지가 있는 요청에는 키와 [프레임 예시](#프레임-한-장의-예시)의 `pts_ns`를 한 번 넣는다. `frame`, `enqueue`, `store`에는 수신 시각 `received_at_unix_ms`도 필수다. 이미지 한 장의 픽셀 형식·너비·높이·행 간격·바이트 수는 예시처럼 최상위에 둔다. 이미지 두 장을 보내는 `enqueue`만 `original`, `inference` 객체에 이 다섯 필드를 각각 넣는다. [프레임별 저장 요청](#프레임-단위-저장을-위한-ipc)의 둘째 FD는 판정 목록을 담는다.
 
 | 요청 → 결과 | 송신 → 수신 | FD와 필수 정보 | 결과 대응과 의미 |
 | --- | --- | --- | --- |
@@ -44,7 +44,7 @@
 | `enqueue` → `enqueue_result` | `gate-filter` → `gate-audit` | [선별](preprocessing.md) 시각 `selected_ns`(부호 없는 64비트 정수)를 넣고 [원본과 판정용 이미지](#같은-프레임의-용도-구분) 순서로 FD 2개를 전달한다. 판정용 긴 변은 최대 960px | 프레임 키로 [등록 성공 또는 거부](#판정-큐-등록-확인)를 알린다. 성공 시 `gate-audit`가 부여한 `request_id`와 실제 등록에 사용한 `list_version`을 포함한다. |
 | `infer` → `infer_result` | `gate-audit` → `gate-vlm-client` | 판정용 이미지 1개, `request_id`, `prompt`, [호출 제한 시간](d315aop.md#vlm-응답-기한) `timeout_seconds` | `request_id`와 추출한 답변 문자열 `text` 또는 오류를 돌려준다. [두 필드 검증](audit.md#판정-응답-규격)은 `gate-audit`가 맡는다. |
 | `infer_started` | `gate-vlm-client` → `gate-audit` | FD 없음. `infer`의 `notify_start`가 `true`이면 HTTP 호출 직전에 같은 `request_id`를 한 번 보낸다. | 호출 전 준비 오류는 시작 통지 없이 `infer_result`로 보낸다. |
-| `store` → `store_result` | `gate-audit` → `gate-storage` | 입력 해상도 원본 FD와 [유효한 판정 목록](storage.md#json-결과-예시) FD, 수신 시각 `received_at_unix_ms`. 모든 호출이 끝나면 프레임당 최대 한 번 전달한다. | `request_id`와 프레임 키로 [파일 쌍 저장](storage.md#저장-단위) 성공 또는 실패를 비동기 통지한다. TCP 수신 완료를 기다리지 않는다. |
+| `store` → `store_result` | `gate-audit` → `gate-storage` | 원본과 [판정 목록](storage.md#json-결과-예시) 순으로 FD 2개, 등록 시 `request_id`, 목록 길이 `results_bytes`. 모든 호출이 끝나면 프레임당 최대 한 번 전달한다. | `request_id`와 프레임 키로 [파일 쌍 저장](storage.md#저장-단위) 성공 또는 실패를 비동기 통지한다. TCP 수신 완료를 기다리지 않는다. |
 
 예를 들어 `front/7350123456789/42`를 `req-17`로 등록하면 각 VLM 호출에는 `req-17`, `req-17-2` 등 고유 ID를 부여한다. 첫 호출이 실패해도 `store`와 `store_result`의 최상위 `request_id`는 등록 시 ID인 `req-17`이다. 목록의 각 항목에는 실제로 유효한 응답을 받은 호출의 ID를 쓴다. 같은 프레임을 송출과 저장에서 각각 검출해도 두 `detection_id`와 용도는 구분한다. 판정 호출 실패, 사진 검출 실패, 파일 쓰기 실패에는 각각 [판정 오류](audit.md#판정-큐와-순차-처리), [블러 예외](storage.md#사진마다-얼굴-처리), [저장 오류](storage.md#저장-실패와-복구) 정책을 적용한다.
 
@@ -106,7 +106,7 @@
 - `(source_id, session_id, frame_id)`가 한 프레임을 식별한다. 입력을 다시 열거나 해상도·형식이 바뀌면 새 세션을 만든다. `frame_id`는 세션 안에서 증가한다.
 - `gate-filter`와 `gate-audit`는 배정된 `source_id`와 다른 입력을 거부한다. `gate-filter`는 입력 종류와 관계없이 `(source_id, session_id)` 단위로 [비교 기준](preprocessing.md#판정-큐-등록-전-선별)을 관리한다.
 - 이전 세션에서 늦게 도착한 후보는 폐기한다. 재연결 전에 [판정 큐](audit.md#판정-큐와-순차-처리)에 등록한 건은 원래 세션 ID로 처리한다. 등록이 허용되고 프롬프트가 있으면 새 세션의 첫 정상 이미지를 기존 대기 건 뒤에 넣는다. 입력 재연결은 일시정지를 해제하지 않는다.
-- `received_at_unix_ms`는 `gate-ingest`가 디코딩한 프레임을 수신한 시각을 Unix 밀리초 정수로 나타낸다. 위 값은 한국시간 2026-12-19 09:15:32.123이다. `frame` → `enqueue` → 메모리 또는 임시 파일 → `store`를 거쳐도 바꾸지 않는다.
+- `received_at_unix_ms`는 `gate-ingest`가 디코딩한 프레임을 수신한 시각을 Unix 밀리초로 나타낸 부호 없는 64비트 정수다. 위 값은 한국시간 2026-12-19 09:15:32.123이다. `frame` → `enqueue` → 메모리 또는 임시 파일 → `store`를 거쳐도 바꾸지 않는다.
 - `pts_ns`는 미디어 재생 시각을 나노초로 환산한 값이다. 제공되지 않으면 `null`로 둔다. 처리 기한은 별도의 단조 시계로 계산한다. `pts_ns`와 장치 내부 처리 시간만으로는 [촬영부터 외부 화면 표시까지의 지연](streaming.md#영상-지연-목표)을 확인할 수 없다.
 - 이 예시는 패딩이 없는 RGB8 이미지다. 한 행은 1,600 × 3 = 4,800바이트이고 전체는 4,800 × 1,200 = 5,760,000바이트다. 여러 평면을 쓰는 형식을 채택할 때는 평면별 오프셋과 행 간격을 명시한다.
 - 검출 좌표는 `[x, y, width, height]` 형식의 요청 이미지 픽셀 단위다. 축소·패딩을 적용한 검출기는 역변환해서 보낸다. 정상 응답의 빈 배열은 얼굴 미검출이다. 시간 초과나 손상된 응답은 검출 실패로 구분한다.
@@ -145,30 +145,36 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 
 ## 버퍼 수명과 지연 처리
 
-1. 송신자는 프레임을 완성한 뒤 쓰기 가능한 공유 매핑을 해제하고 변경·크기 조정을 막는 seal을 설정한다. 수신자는 원본을 읽기 전용으로 매핑한다. `gate-stream`과 `gate-storage`는 각각 별도 출력 버퍼에서 블러를 처리한다.
+1. 송신자는 이미지와 판정 목록의 각 버퍼를 완성한 뒤 변경·크기 조정을 막는 seal을 설정한다. 수신자는 봉인과 크기를 확인하고 읽기 전용으로 매핑한다. `gate-stream`과 `gate-storage`는 각각 별도 출력 버퍼에서 블러를 처리한다.
 2. 수신자는 메시지 버전, 잘림 여부, FD 수, 프레임 크기와 실제 버퍼 범위를 확인한다. 잘못된 메시지를 거부할 때도 받은 FD를 닫는다.
 3. `gate-filter`는 최근 등록한 프레임의 작은 비교용 사본을 유지한다. 품질 미달이나 유사도 때문에 제외한 원본은 즉시 해제한다. 통과한 원본은 중계나 디코더 버퍼를 붙잡지 않도록 필요시 별도 메모리에 복사한다.
 4. `gate-audit`는 [판정 큐](audit.md#판정-큐와-순차-처리)의 첫 요청만 VLM에 보내고 응답은 현재 처리 중인 요청 ID와 대조한다. `gate-audit`는 `notify_start: true`를 지정하고 준비 단계에서 최대 10초간 시작 통지나 오류를 기다린다. `gate-vlm-client`는 이미지 인코딩 후 HTTP 호출을 시작할 때 단조 시계로 응답 기한을 계산한다. `gate-audit`는 시작 통지를 받은 뒤부터 해당 기한에 IPC 전달 여유 500ms를 더해 장애를 감시한다. HTTP 응답 기한 자체는 연장하지 않는다. 오류·시간 초과 시 해당 호출만 로그에 남기고 다음 프롬프트로 진행한다. 늦은 응답은 폐기한다.
 5. 송출 큐, 선별 전 후보 큐, 선별 후 판정 큐에는 [각 큐의 포화 정책](#입력-분기와-큐-포화)을 적용한다. 항목을 취소하거나 버릴 때는 해당 경로가 가진 FD와 매핑만 해제한다.
-6. 원본과 결과 목록의 바이트를 모두 저장 큐 한도에 반영한다. `gate-audit`는 같은 프레임의 모든 프롬프트 처리가 끝나면 공유한 원본·판정용 FD를 닫는다. `gate-storage`는 처리가 끝나면 자신의 FD와 매핑을 해제한다. 저장 큐가 가득 차거나 연결할 수 없으면 `gate-audit`는 [저장 실패](storage.md#저장-실패와-복구)를 기록한 뒤 바로 다음 판정을 진행한다.
-7. [결과 전송 작업](storage.md#저장과-전송-분리-제안)은 저장한 JSON과 WebP 바이트만 참조한다. TCP 수신이 늦어져도 원본 FD와 매핑의 수명을 연장하지 않는다.
+6. `gate-audit`의 저장 응답 대기와 `gate-storage`의 처리 대기·진행 작업은 각각 최대 8프레임·128 MiB다. 원본 크기와 직렬화한 판정 목록 크기를 합산한다. `gate-audit`는 저장 요청을 보낸 뒤 이미지와 판정 목록의 FD·매핑을 해제하고 다음 프레임을 처리한다. 저장 응답은 비동기로 확인하며 기한은 30초다. `gate-storage`는 처리가 끝나면 두 FD와 매핑을 해제한다. 저장 큐 포화나 연결 오류는 [저장 실패](storage.md#저장-실패와-복구)로 기록한다.
+7. [결과 전송 작업](storage.md#저장과-전송-분리)은 저장한 JSON과 WebP 바이트만 참조한다. TCP 수신이 늦어져도 원본 FD와 매핑의 수명을 연장하지 않는다.
 8. 어느 입력에서든 한쪽 큐가 찼다는 이유로 입력 읽기를 늦추지 않는다. 입력이 정상 종료되거나 끊겨도 이미 판정 큐에 등록한 건은 처리한다. 내부 IPC 연결이 끊기면 해당 연결에서 인계가 끝나지 않은 요청과 잔여 FD를 정리한다.
 
 이 방식에도 디코더 출력 복사와 GPU 전송 비용이 남을 수 있다. Jetson 전용 버퍼 공유는 장치 이식 시 검토할 항목이다.
 
-## 프레임 단위 저장을 위한 IPC 변경안
+## 프레임 단위 저장을 위한 IPC
 
-프롬프트가 최대 32개라서 [개별 응답](audit.md#vlm의-openai-호환-api)이 각각 패킷 상한 이내여도 합친 결과가 한 패킷에 들어가지 않을 수 있다. `store`의 작은 JSON 헤더에는 프레임 키, 등록 시 요청 ID, 원본 레이아웃, `pts_ns`, `received_at_unix_ms`와 결과 목록의 바이트 수를 담는다.
+프롬프트가 최대 32개라서 [개별 응답](audit.md#vlm의-openai-호환-api)이 각각 패킷 상한 이내여도 전체 판정 목록은 한 패킷을 넘을 수 있다. [`gate-audit`](../modules/gate-audit/src/worker.rs)는 모든 호출이 끝난 뒤 유효한 판정이 있는 프레임만 `store` 한 건으로 전달한다.
 
-- 첫 FD에는 원본을, 둘째 FD에는 호출 순서대로 모은 UTF-8 JSON 배열을 담는다. 두 FD 모두 읽기 전용으로 봉인하고 프레임 키, 역할, 길이를 대조한다. 결과 목록의 요청 ID도 등록 ID와 대조한다.
-- 배열은 1~32개 항목으로 제한한다. 개별 응답의 최대 크기와 식별자, 사진 정보를 고려해 [저장·TCP JSON](storage.md#연결과-전송-형식-제안)은 최대 3 MiB로 잡는다. 크기 초과, 빈 목록, 중복 또는 다른 프레임의 요청 ID, 잘못된 필드가 있으면 저장 전체를 거부한다. 판정 근거를 잘라내지 않는다.
-- 판정 관리, 개별 VLM 요청과 응답, 영상 송출의 패킷 한도는 유지한다.
+| 전달 항목 | 내용 |
+| --- | --- |
+| JSON 헤더 | `version`, `type`, 프레임 키, 등록 시 `request_id`, `pts_ns`, `received_at_unix_ms`, 원본의 RGB8 레이아웃 다섯 필드, `results_bytes` |
+| 첫 FD (`Role::Original`) | 행 패딩을 포함한 입력 해상도 원본. 실제 크기는 헤더의 `size_bytes`와 일치해야 한다. |
+| 둘째 FD (`Role::Results`) | [`results` 배열](storage.md#json-결과-예시) 자체를 UTF-8 JSON으로 직렬화한 바이트. 길이는 `results_bytes`와 일치해야 하며 1~3,145,728바이트다. |
+
+[`gate-ipc`](../ipc/src/buffer.rs)는 두 FD의 봉인, 역할, 프레임 키와 실제 길이를 확인한다. 원본은 너비·높이·행 간격, 판정 목록은 등록 시 요청 ID와 목록 길이까지 memfd 이름으로 대조한다. 수신 헤더가 유효해도 FD 수·순서·식별자·길이가 맞지 않으면 `invalid_buffer`로 거부한다.
+
+[`gate-storage`](../modules/gate-storage/src/record.rs)는 1~32개의 판정을 검사한다. 각 `request_id`는 등록 시 ID 또는 여기에 `-2`부터 `-32`까지의 호출 순번을 붙인 값이다. 순번은 증가해야 하며 실패한 호출의 자리는 건너뛴다. 빈 배열, 잘못된 필드, 요청 ID나 프롬프트 ID 중복은 `invalid_result`로 거부한다. 둘째 FD와 사진 정보까지 더한 [저장·전송용 JSON](storage.md#연결과-전송-형식)에 각각 3 MiB 한도를 적용한다. 최종 JSON이 한도를 넘으면 판정 근거를 자르지 않고 `result_too_large`로 저장에 실패한다.
 
 ## 구현된 v1 연결과 필드
 
-이 절은 프레임별 저장 변경 전 코드 기준이다. 현재 `frame`과 `enqueue`에는 수신 시각이 없고 `store`는 판정 한 건과 원본 FD 한 개를 받는다.
+[gate-ipc](../ipc/src/socket.rs)는 `store`를 포함해 모든 JSON 패킷을 최대 **65,536바이트**로 제한한다. FD로 전달하는 이미지와 판정 목록에는 별도의 크기 제한을 적용한다.
 
-[gate-ipc](../ipc/src/lib.rs)는 JSON 패킷을 최대 65,536바이트로 제한한다. 원본 레이아웃과 판정 식별자를 추가하는 `store`만 최대 66,560바이트까지 허용한다. 관리 연결은 `Socket::pair()`로 만들고 자식 측을 `Command::stdin(child.into_stdio())`로 넘긴다. 자식은 `Socket::management()?`로 열고 첫 `configure`를 읽는다. 관리 연결 단절은 종료로 처리한다. 데이터 수신자는 전용 경로에 `Listener::bind`한 뒤 준비를 알린다. 송신자는 `Socket::connect`를 사용한다. 프레임 경로는 구독마다 지속 연결, 나머지 작업은 요청별 새 연결도 허용한다. 수신자는 EOF 후 다음 연결도 수락한다. I/O 대기에는 시간 제한 또는 종료 시 `shutdown()`을 사용한다.
+관리 연결은 `Socket::pair()`로 만들고 자식 측을 `Command::stdin(child.into_stdio())`로 넘긴다. 자식은 `Socket::management()?`로 열고 첫 `configure`를 읽는다. 관리 연결 단절은 종료로 처리한다. 데이터 수신자는 전용 경로에 `Listener::bind`한 뒤 준비를 알린다. 송신자는 `Socket::connect`를 사용한다. 프레임 경로는 구독마다 지속 연결, 나머지 작업은 요청별 새 연결도 허용한다. 수신자는 EOF 후 다음 연결도 수락한다. I/O 대기에는 시간 제한 또는 종료 시 `shutdown()`을 사용한다.
 
 관리 패킷의 추가 필드는 모두 최상위에 있다. 소켓 경로는 감독자가 전용 디렉터리 아래에 배정한다. 경로에 쓰는 소스·요청 ID에는 ASCII 영숫자와 `_-`를 사용하고 세션 ID는 10진수 문자열로 제한한다. 각 ID는 64바이트 이내다.
 
@@ -185,7 +191,7 @@ CPU에서 동작하는 `gate-yunet`은 송출과 저장에 별도 요청 큐와 
 - `subscribe`에는 `source_id`, `route`, `socket`(해당 수신자의 listen)을 넣는다. `unsubscribe`에는 앞 두 필드만 넣는다. `input_state.state`는 `ready`, `disconnected`, `error`, `ended` 중 하나다. 세션 ID는 새 세션마다 단조 증가하는 CLOCK_MONOTONIC 나노초의 10진수 문자열로 보낸다.
 - 송출용 `command`, `command_result`는 외부 요청과 응답 필드에 공통 헤더와 두 ID를 붙인다. `stream_state`는 소스와 설정 번호, 성공 시 경로와 전체 설정 3개, 실패 시 error와 restored를 포함한다. 초기 준비에서만 `ready`를 보낸다. 게시 중 장애로 재시작이 필요하면 stream 프로세스가 실패 종료한다.
 - `Socket::send_msg(&msg)`와 `send(&msg, &[&buffer])`는 version 생략 시 1을 넣는다. 수신한 `Packet`에는 `msg`와 순서대로 매핑한 `buffers`가 있다. `response(&request, None)`은 성공 응답의 헤더와 식별자를 만든다. 반환값에 필수 결과를 추가한다. 오류 시 두 번째 인수로 `Some("사유 코드")`를 사용한다. 응답은 `matches_response`와 현재 요청 상태를 함께 검사한다. faces는 음이 아닌 정수 좌표 배열이다.
-- `image(width,height,stride)`는 RGB8의 다섯 필드를 만든다. `Buffer::new(&msg, role, &pixels)`에 완성한 요청 JSON과 행 패딩 포함 바이트를 넣는다. `Role::Original`은 frame, detect, store 및 enqueue의 첫 FD, `Role::Inference`는 infer와 enqueue의 둘째 FD다. 크기가 같아도 둘을 따로 만든다. 프레임 키·역할·레이아웃을 memfd 이름으로 대조하므로 /proc이 필요하다. `bytes()`는 읽기 전용이다. 식별 가능한 작업 요청의 FD 오류에는 수신 함수가 invalid_buffer를 회신한 뒤 오류를 반환한다.
-- 현재 `store`에는 [판정 항목](audit.md#결과-예시)의 필드와 프레임 키, 원본 레이아웃, `pts_ns`를 최상위에 넣는다. `infer_result.text`는 추출한 원문 그대로의 문자열이다. 작업별 예시는 [패킷 시험](../ipc/src/socket.rs)을 참조한다.
+- `image(width,height,stride)`는 RGB8의 다섯 필드를 만든다. `Buffer::new(&msg, role, &pixels)`에 완성한 요청 JSON과 행 패딩 포함 바이트를 넣는다. `Role::Original`은 `frame`과 `detect`의 유일한 FD이자 `enqueue`와 `store`의 첫 FD다. `Role::Inference`는 `infer`의 유일한 FD와 `enqueue`의 둘째 FD에 쓴다. 크기가 같아도 두 이미지의 버퍼를 따로 만든다. `store`의 둘째 FD에는 `Role::Results`를 쓴다. memfd 이름을 대조하므로 `/proc`이 필요하다. `bytes()`는 읽기 전용이다.
+- `infer_result.text`는 추출한 원문 그대로의 문자열이다. 작업별 예시는 [패킷 시험](../ipc/src/socket.rs)을 참조한다.
 
 기동 환경의 기본 경로는 `GATE_CONFIG_DIR=/etc/vision-gate`(sources.yaml, audit.yaml, storage.yaml, mediamtx.yml, yunet.onnx), `GATE_RUN_DIR=/run/vision-gate`, `GATE_TUNNEL_SOCKET=/run/vision-tunnel/register.sock`, `AUDIT_SPOOL_DIR=/var/spool/vision-gate/audit`(배포 이미지에서 고정), `AUDIT_STORAGE_DIR=/var/lib/vision-gate/audit`, `AUDIT_STATE_DIR=/var/lib/vision-gate/config`(audits.yaml)이다. `GATE_CONTROL_ADDR=127.0.0.1:8555`, `GATE_RTSP_ADDR=127.0.0.1:8554`는 루프백만 사용한다. `GATE_PUBLISH_USER`와 `GATE_PUBLISH_PASSWORD`는 게시용 Basic 인증에 사용한다. `GATE_RESULT_ADDR`는 내부망 주소와 포트로 명시하고 미지정 시 수신 포트를 닫는다. 호스트 시험에서만 마운트를 대신할 전용 디렉터리를 `GATE_TEST_STORAGE_DIR`로 지정할 수 있다.

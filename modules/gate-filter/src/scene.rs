@@ -93,6 +93,7 @@ pub fn enqueue(frame: &Packet) -> io::Result<(Value, Buffer)> {
     let request = json!({
         "type":"enqueue", "source_id":m["source_id"], "session_id":m["session_id"],
         "frame_id":m["frame_id"], "pts_ns":m["pts_ns"], "selected_ns":selected_ns,
+        "received_at_unix_ms":m["received_at_unix_ms"],
         "original":image(w,h,m["stride_bytes"].as_u64().unwrap() as usize),
         "inference":image(iw,ih,iw as usize * 3)
     });

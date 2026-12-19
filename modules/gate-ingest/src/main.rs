@@ -15,7 +15,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 // Input errors are deliberately category codes. Device paths, URIs and decoder
@@ -129,6 +129,12 @@ impl Input {
             return Err("invalid_layout");
         }
         let arrival = monotonic_ns();
+        let received_at_unix_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "invalid_clock")?
+            .as_millis()
+            .try_into()
+            .map_err(|_| "invalid_clock")?;
         let sample_time = match (self.playback, pts) {
             (Some((base, _)), Some(t)) => t.saturating_sub(base).max(0) as u64,
             _ => arrival,
@@ -153,6 +159,7 @@ impl Input {
         msg["session_id"] = json!(self.session.to_string());
         msg["frame_id"] = json!(self.id);
         msg["pts_ns"] = json!(pts);
+        msg["received_at_unix_ms"] = json!(received_at_unix_ms);
         let Ok(original) = Buffer::new(&msg, Role::Original, rgb) else {
             eprintln!(
                 "gate-ingest source={} session={} frame={} buffer_error",

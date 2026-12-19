@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 
-from integration import HOST, ROOT, Model, Player, command, connect, port, read_pair, wait
+from integration import HOST, ROOT, Model, Player, command, connect, port, read_pair, saved_frames, wait
 
 SPOOL = "/var/spool/vision-gate/audit"
 ARCHIVE = "/var/lib/vision-gate/audit"
@@ -82,18 +82,19 @@ def check(image, video, model, work, server):
             assert command(ctl, "stop")["ok"]
         docker("stop", "-t", "15", cid)
         assert docker("inspect", cid, "--format", "{{.State.ExitCode}}") == "0"
-        saved = storage / "clip" / first["session_id"] / first["request_id"]
+        old = saved_frames(storage)
+        assert old[first["session_id"], first["frame_id"]] == first
+        files = {p: p.read_bytes() for p in storage.glob("*/*") if p.is_file()}
         previous = server.calls
         docker("cp", str(stale), f"{cid}:{SPOOL}/")
         docker("start", cid)
         wait(lambda: server.calls > previous)
         docker("cp", f"{cid}:{SPOOL}", str(work / "after"))
         assert not (work / "after" / stale.name).exists()
-        wait(lambda: any(p.parent.name != first["session_id"]
-                         for p in (storage / "clip").glob("*/*") if (p / "result.json").exists()))
-        assert json.loads((saved / "result.json").read_bytes()) == first
-        assert (saved / "image.webp").is_file()
+        wait(lambda: any(p not in files for p in storage.glob("????-??-??/[0-9]*.json")))
         docker("stop", "-t", "15", cid)
+        assert all(p.read_bytes() == raw for p, raw in files.items())
+        assert any(session != first["session_id"] for session, _ in saved_frames(storage))
     # A mistaken bind over the spool must not expose or delete host files.
     mounted = work / "mounted"
     mounted.mkdir(mode=0o700)

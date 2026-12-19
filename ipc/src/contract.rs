@@ -137,9 +137,10 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
         }
     }
     let roles: &[Role] = match ty {
-        "frame" | "store" | "detect" => &[Role::Original],
+        "frame" | "detect" => &[Role::Original],
         "infer" => &[Role::Inference],
         "enqueue" => &[Role::Original, Role::Inference],
+        "store" => &[Role::Original, Role::Results],
         _ => &[],
     };
     if !roles.is_empty()
@@ -148,6 +149,9 @@ pub(crate) fn validate(msg: &Value) -> io::Result<&'static [Role]> {
             .is_some_and(|v| v.is_null() || v.is_i64() || v.is_u64())
     {
         return Err(invalid("missing or invalid pts_ns"));
+    }
+    if matches!(ty, "frame" | "enqueue" | "store") && !msg["received_at_unix_ms"].is_u64() {
+        return Err(invalid("missing or invalid received_at_unix_ms"));
     }
     if ty == "enqueue" && !msg["selected_ns"].is_u64()
         || ty == "detect" && !msg["deadline_ns"].is_u64()

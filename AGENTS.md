@@ -64,8 +64,10 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
 - Test detector errors, blur failures and valid empty detections separately.
   Both [streams](docs/streaming.md#예외-송출) and [stored photos](docs/storage.md#사진마다-얼굴-처리)
   use the unblurred frame on empty detections or processing failures.
-  Record the reason for failures. Save one full-resolution lossless WebP
-  per valid result, using the blurred copy when face blurring succeeds.
+  Record the reason for failures. Once all prompts for a frame finish,
+  save its valid results in one JSON file and one full-resolution lossless
+  WebP, using the blurred copy when face blurring succeeds. Skip frames
+  with no valid results.
 - Keep [temporary queue files](docs/storage.md#판정-대기용-임시-파일) in
   the container's writable layer without a volume or bind mount. They
   may contain unblurred frames and do not require WebP. Verify cleanup
@@ -79,5 +81,5 @@ The first target is the AVerMedia D315AOP with a Jetson AGX Orin 64GB and
   [Docker secret mounts](https://docs.docker.com/build/building/secrets/)
   if a build needs credentials.
 - Test retention in a temporary directory with synthetic data and a controlled
-  clock. Verify that each expired image and its result are deleted together
+  clock. Verify that each expired image and its result list are deleted together
   and unrelated files remain untouched.

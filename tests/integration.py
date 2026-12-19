@@ -2,6 +2,7 @@
 import argparse
 import base64
 import contextlib
+from datetime import datetime, timedelta
 import http.server
 import json
 import os
@@ -20,6 +21,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
+MAX_RECORD_BYTES = 3 * 1024 * 1024
 
 
 def wait(condition, seconds=8):
@@ -114,18 +116,60 @@ def stalled(process, name):
             os.kill(pid, signal.SIGCONT)
 
 
+def frame_record(storage, raw):
+    """Validate the shared metadata and locate the matching dated JSON, including collisions."""
+    assert 0 < len(raw) <= MAX_RECORD_BYTES
+    frame = json.loads(raw)
+    assert frame["source_id"] == "clip" and frame["session_id"]
+    received = datetime.fromisoformat(frame["received_at"])
+    assert received.utcoffset() == timedelta(hours=9)
+    assert received.isoformat(timespec="milliseconds") == frame["received_at"]
+    # Older Python versions require an exact fraction length. Only the UTC offset matters here.
+    saved = datetime.fromisoformat(re.sub(r"\.\d+", "", frame["saved_at"]).replace("Z", "+00:00"))
+    assert saved.utcoffset() == timedelta(0)
+    results = frame["results"]
+    assert 1 <= len(results) <= 32
+    assert len({r["request_id"] for r in results}) == len(results)
+    for entry in results:
+        assert entry["request_id"] and entry["audit_id"] and entry["revision"] >= 0
+        assert entry["status"] == "ok" and entry["verdict"] in ("pass", "fail", "unknown")
+        assert entry["reason"].strip()
+
+    day = storage / received.strftime("%Y-%m-%d")
+    stamp = received.strftime("%H-%M-%S.%f")[:-3]
+    stem = f'{stamp}_{frame["source_id"]}_{frame["frame_id"]}'
+    path = day / (stem + ".json")
+    if not path.is_file() or path.read_bytes() != raw:
+        path, = (p for p in day.glob(stem + "~*.json")
+                 if re.fullmatch(r"[1-9][0-9]*", p.stem[len(stem) + 1:]) and p.read_bytes() == raw)
+    return path, frame
+
+
+def saved_frames(storage):
+    """Check the completed archive after shutdown, including orphan and duplicate files."""
+    paths = list(storage.rglob("*.json"))
+    assert {p.with_suffix(".webp") for p in paths} == set(storage.rglob("*.webp"))
+    frames = {}
+    for path in paths:
+        expected, frame = frame_record(storage, path.read_bytes())
+        assert expected == path
+        check_webp(frame, path.with_suffix(".webp").read_bytes())
+        key = frame["session_id"], frame["frame_id"]
+        assert key not in frames
+        frames[key] = frame
+    return frames
+
+
 def read_pair(stream, storage):
     lengths = stream.read(8)
     assert len(lengths) == 8
     j, w = struct.unpack(">II", lengths)
-    assert 0 < j < 1024 * 1024 and 0 < w < 32 * 1024 * 1024
+    assert 0 < j <= MAX_RECORD_BYTES and 0 < w < 32 * 1024 * 1024
     record = stream.read(j)
     photo = stream.read(w)
-    result = json.loads(record)
-    assert result["source_id"] == "clip" and result["status"] == "ok"
-    directory = storage / "clip" / result["session_id"] / result["request_id"]
-    assert (directory / "result.json").read_bytes() == record
-    assert (directory / "image.webp").read_bytes() == photo
+    assert len(record) == j and len(photo) == w
+    path, result = frame_record(storage, record)
+    assert path.with_suffix(".webp").read_bytes() == photo
     check_webp(result, photo)
     assert result["image"]["face_status"] in ("no_face", "blurred")
     return result
@@ -149,17 +193,11 @@ def verify_live(work):
         r'^gate-vlm-client .* request_id="([^"]+)" elapsed_ms=\d+ result=ok$', log, re.MULTILINE)
     assert calls and calls == [key for _, _, key in registered]
     assert len(set(calls)) == len(calls)
-    storage = work / "storage"
+    frames = saved_frames(work / "storage")
+    assert len(frames) == len(calls)
     for session, frame, key in registered:
-        folder = storage / "clip" / session / key
-        result = json.loads((folder / "result.json").read_bytes())
-        assert result["source_id"] == "clip" and result["session_id"] == session
-        assert result["frame_id"] == int(frame) and result["request_id"] == key
-        assert result["status"] == "ok" and result["verdict"] in ("pass", "fail", "unknown")
-        assert result["reason"].strip()
-        check_webp(result, (folder / "image.webp").read_bytes())
-    assert len(list(storage.rglob("result.json"))) == len(calls)
-    assert len(list(storage.rglob("image.webp"))) == len(calls)
+        result, = frames[session, int(frame)]["results"]
+        assert result["request_id"] == key
     return len(calls)
 
 
@@ -276,7 +314,8 @@ def exercise(process, work, ports, server, stage):
                 fresh.play()
                 assert fresh.next_frame() != fresh.next_frame()
         first = read_pair(reader, work / "storage")
-        assert first["reason"] == "sample-1" and first["frame_id"] == 1
+        decision, = first["results"]
+        assert decision["reason"] == "sample-1" and first["frame_id"] == 1
         player.close()
         assert not command(b, "update", long_edge_px=1)["ok"]
         changed = command(b, "update", fps=10)
@@ -290,7 +329,8 @@ def exercise(process, work, ports, server, stage):
         wait(lambda: server.calls > stopped)
         while True:
             later = read_pair(reader, work / "storage")
-            if int(later["reason"].split("-")[1]) > stopped:
+            decision, = later["results"]
+            if int(decision["reason"].split("-")[1]) > stopped:
                 break
         assert later["frame_id"] > first["frame_id"]
         assert later["session_id"] == first["session_id"]
@@ -416,13 +456,12 @@ def run(args, work):
         assert proc.returncode == 0
         assert not (work / "tunnel").exists()
         assert environment["GATE_PUBLISH_PASSWORD"] not in (work / "log").read_text()
-        assert not (storage / "second").exists()
         assert not list((work / "spool").glob("*.pending"))
         if args.stage == "live":
             print(f"live passed, verified VLM responses and saved pairs={verify_live(work)}")
         else:
             print(f"{args.stage} passed, HTTP fixture requests={server.calls}, "
-                  f"saved pairs={len(list(storage.rglob('result.json')))}")
+                  f"saved pairs={len(saved_frames(storage))}")
 
 
 if __name__ == "__main__":
