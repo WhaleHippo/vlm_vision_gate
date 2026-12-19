@@ -71,13 +71,12 @@ flowchart TB
     P["audit.yaml"] --> A
     V <-->|"로컬 호출"| L["기존 로컬 VLM"]
     D -->|"JSON · WebP 저장"| B["호스트 SSD/HDD"]
-    D -->|"저장 후 TCP 전송"| T["결과 전용 SSH 터널"]
-    T -->|"같은 요청의 JSON과 WebP"| E["외부 수신 프로그램"]
+    D -->|"내부망 TCP 직접 전송"| E["내부망 수신 프로그램"]
 ```
 
 위 그림은 영상과 판정 데이터의 이동 방향을 보여준다. [자체 Rust 바이너리 9종](../modules/README.md) 중 `gate-supervisor`는 `gate-control`, 그림에 나온 작업용 바이너리 7종과 외부 미디어 서버 [MediaMTX](https://github.com/bluenviron/mediamtx)를 관리한다. 기존 로컬 VLM, SSH 서버, 영구 저장소는 호스트에 둔다.
 
-[판정 결과 수신](storage.md#tcp-판정-결과-수신)은 송출을 요청하지 않아도 가능하다. 외부 프로그램이 TCP에 연결한 뒤 새로 저장된 파일 쌍만 받는다. 그림의 결과 전용 SSH 터널은 [접속 방식 제안](d315aop.md#호스트와-컨테이너의-경계)이며 스트리밍용 터널 수에 포함하지 않는다.
+[판정 결과 수신](storage.md#tcp-판정-결과-수신)은 영상 송출과 독립적이다. 내부망 프로그램이 [장치의 결과 포트](d315aop.md#호스트와-컨테이너의-경계)에 직접 TCP 연결을 열면 이후 새로 저장된 파일 쌍만 받는다. 마지막 스트리밍용 SSH 터널이 끊겨 영상 송출이 끝나도 결과 전송은 계속한다.
 
 ## 입력 해상도와 처리 크기
 
@@ -121,7 +120,7 @@ sequenceDiagram
     participant A as gate-audit
     participant V as gate-vlm-client
     participant D as gate-storage
-    participant E as 외부 수신 프로그램
+    participant E as 내부망 수신 프로그램
     par 송출 요청 채널
         I->>S: 송출할 프레임
         opt 10 FPS 이하이거나 100ms 구간의 첫 프레임
