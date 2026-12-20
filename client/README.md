@@ -4,14 +4,26 @@ Rust와 Tauri 2로 만든 데스크톱 앱이다. 같은 PC에서 실행하는 G
 
 ## 실행
 
-저장소 전체를 받은 뒤 루트에서 실행한다. 클라이언트는 별도 Cargo 워크스페이스이며 [gate-ingest의 RTSP 수신 코드](../modules/gate-ingest/src/rtsp.rs)를 함께 컴파일한다. HTML·CSS·JavaScript가 실행 파일에 들어가므로 Node.js와 별도 웹 서버는 필요 없다.
+클라이언트는 별도 Cargo 워크스페이스이며 [gate-ingest의 RTSP 수신 코드](../modules/gate-ingest/src/rtsp.rs)를 함께 컴파일한다. HTML·CSS·JavaScript가 실행 파일에 들어가므로 Node.js와 별도 웹 서버는 필요 없다.
+
+**Ubuntu 24.04(WSL 2 포함)**에서는 처음 빌드하기 전에 아래 패키지를 설치한다. WSL에서는 클라이언트를 빌드할 배포판의 터미널을 사용한다.
+
+```sh
+sudo apt update
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev
+pkg-config --modversion glib-2.0 gtk+-3.0 webkit2gtk-4.1
+```
+
+`pkg-config`는 설치된 라이브러리의 빌드 정보를 찾는 도구다. `libwebkit2gtk-4.1-dev`를 설치하면 `libglib2.0-dev`와 `libgtk-3-dev`도 함께 설치된다. 마지막 명령에서 세 라이브러리의 버전이 한 줄씩 출력되는지 확인한다.
+
+저장소 전체를 받은 뒤 저장소 루트에서 실행한다.
 
 ```sh
 cd client
 cargo run --release --locked
 ```
 
-- Rust 1.95로 빌드를 확인했다. Windows는 MSVC 빌드 도구와 Windows SDK, 실행 시 WebView2가 필요하다. Ubuntu 24.04는 빌드에 `build-essential`, `pkg-config`, `libwebkit2gtk-4.1-dev`를 사용한다. Linux에서는 시스템 GTK 3와 WebKitGTK 4.1을 사용한다.
+- Rust 1.95로 빌드를 확인했다. Windows는 MSVC 빌드 도구와 Windows SDK, 실행 시 WebView2가 필요하다. Linux에서는 시스템 GTK 3와 WebKitGTK 4.1을 사용한다.
 - SSH 모드에서는 PATH에 OpenSSH 클라이언트(`ssh`)가 있어야 한다. RTSP over TCP와 H.264 재생은 앱에서 처리한다.
 - `cargo build --release --locked`로 빌드한 실행 파일은 `client/target/release/vision-gate-client`다. Windows에서는 파일명 뒤에 `.exe`가 붙는다.
 
@@ -23,7 +35,8 @@ WSL 안에서 Linux용 클라이언트를 실행하려면 [WSLg](https://learn.m
 
 | 증상 | 확인할 항목 |
 | --- | --- |
-| 빌드 중 `Could not run … pkg-config` 또는 `gdk-3.0` 탐색 실패 | `pkg-config --modversion gtk+-3.0 webkit2gtk-4.1`로 확인한다. `pkg-config`와 `libwebkit2gtk-4.1-dev`가 필요하다. |
+| 빌드 중 `Could not run … pkg-config` | WSL 배포판에 `pkg-config`가 설치돼 있는지 확인한다. |
+| `pkg-config` 설치 후에도 `glib-2.0`, `gobject-2.0` 또는 `gdk-3.0`을 찾지 못함 | GLib·GTK 개발 패키지가 빠졌을 수 있다. [실행](#실행)의 Ubuntu 명령으로 `libwebkit2gtk-4.1-dev`와 의존성을 설치하고 버전을 확인한 뒤 `client/`에서 `cargo run --release --locked`를 다시 실행한다. |
 | 실행 시 `libwebkit2gtk-4.1.so.0`, `libjavascriptcoregtk-4.1.so.0`, `libsoup-3.0.so.0`을 찾지 못함 | Linux 실행 파일만 복사하면 런타임 라이브러리가 빠질 수 있다. `client/`에서 `ldd target/release/vision-gate-client`로 누락 여부를 확인한다. |
 | `Failed to initialize gtk backend!` | WSLg 디스플레이에 접근할 수 있는 터미널에서 실행한다. Wayland 연결에 문제가 있고 X11을 사용할 수 있으면 `GDK_BACKEND=x11 cargo run --release --locked`로 실행한다. |
 
