@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    env,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
@@ -23,12 +24,58 @@ pub struct Ssh {
     pub port: u16,
     #[serde(default)]
     pub identity: String,
+    pub password: Option<String>,
 }
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
-const SSH_FAILED: &str = "SSH 연결 실패. 호스트 키(known_hosts), 공개 키 인증, 포워딩과 stream-tunnel 설정을 확인하세요.";
+const SSH_FAILED: &str = "SSH 연결 실패. 호스트 키(known_hosts), SSH 키 또는 비밀번호, 포워딩과 stream-tunnel 설정을 확인하세요.";
 const DISCONNECTED: &str = "제어 연결이 끊겼습니다. 다시 연결한 뒤 적용 결과를 확인하세요.";
 const INVALID_REPLY: &str = "제어 응답이 올바른 JSON 한 줄이 아닙니다.";
+const ASKPASS_MODE: &str = "VISION_GATE_SSH_ASKPASS";
+// OpenSSH reads at most 1023 bytes and stops at NUL, CR or LF.
+const MAX_PASSWORD_BYTES: usize = 1023;
+
+fn valid_password(password: &str) -> bool {
+    !password.is_empty()
+        && password.len() <= MAX_PASSWORD_BYTES
+        && !password.contains(['\0', '\r', '\n'])
+}
+
+// OpenSSH invokes this executable again with the prompt as its only argument.
+// Only answer the login prompt, never a confirmation or password change.
+fn answer_password(prompt: &str, input: impl Read, mut output: impl Write) -> io::Result<()> {
+    if !prompt.trim_end().ends_with("'s password:") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut password = String::new();
+    input
+        .take((MAX_PASSWORD_BYTES + 1) as u64)
+        .read_to_string(&mut password)?;
+    if !valid_password(&password) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    output.write_all(password.as_bytes())?;
+    output.flush()
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_askpass() -> Option<std::process::ExitCode> {
+    use std::process::ExitCode;
+    env::var_os(ASKPASS_MODE)?;
+    let prompt = env::args_os().nth(1).unwrap_or_default();
+    let ok = env::var_os("SSH_ASKPASS_PROMPT").is_none()
+        && answer_password(
+            &prompt.to_string_lossy(),
+            io::stdin().lock(),
+            io::stdout().lock(),
+        )
+        .is_ok();
+    Some(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
 
 impl Ssh {
     fn command(&self, forwards: [(u16, u16); 2]) -> Result<Command, String> {
@@ -54,12 +101,9 @@ impl Ssh {
         // A dedicated session must execute the registration command. Never use -N
         // or inherit another session's forwards, local commands or authentication.
         cmd.args(["-nT", "-a", "-x", "-F", "none", "-S", "none"])
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         for option in [
-            "BatchMode=yes",
-            "PreferredAuthentications=publickey",
             "StrictHostKeyChecking=yes",
             "UpdateHostKeys=no",
             "ExitOnForwardFailure=yes",
@@ -69,12 +113,39 @@ impl Ssh {
         ] {
             cmd.args(["-o", option]);
         }
-        if !self.identity.is_empty() {
-            let key = Path::new(&self.identity);
-            if !key.is_absolute() || !key.is_file() {
-                return Err("SSH 키 파일의 절대 경로를 확인하세요.".into());
+        if let Some(password) = &self.password {
+            if !self.identity.is_empty() {
+                return Err("SSH 키와 비밀번호 중 한 가지 인증 방식만 선택하세요.".into());
             }
-            cmd.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(key);
+            if !valid_password(password) {
+                return Err("SSH 비밀번호는 줄바꿈이나 NUL 없이 1~1023바이트로 입력하세요.".into());
+            }
+            let helper =
+                env::current_exe().map_err(|_| "SSH 비밀번호 인증을 준비할 수 없습니다.")?;
+            for option in [
+                "BatchMode=no",
+                "PreferredAuthentications=password",
+                "NumberOfPasswordPrompts=1",
+                "PubkeyAuthentication=no",
+            ] {
+                cmd.args(["-o", option]);
+            }
+            cmd.env("SSH_ASKPASS", helper)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env_remove("SSH_ASKPASS_PROMPT")
+                .env(ASKPASS_MODE, "1")
+                .stdin(Stdio::piped());
+        } else {
+            cmd.args(["-o", "BatchMode=yes"])
+                .args(["-o", "PreferredAuthentications=publickey"])
+                .stdin(Stdio::null());
+            if !self.identity.is_empty() {
+                let key = Path::new(&self.identity);
+                if !key.is_absolute() || !key.is_file() {
+                    return Err("SSH 키 파일의 절대 경로를 확인하세요.".into());
+                }
+                cmd.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(key);
+            }
         }
         cmd.arg("-p")
             .arg(self.port.to_string())
@@ -156,6 +227,13 @@ impl Connection {
             cmd.spawn()
                 .map_err(|_| "OpenSSH 클라이언트(ssh)를 실행할 수 없습니다.")?,
         );
+        // Askpass inherits this pipe during authentication. With -n, OpenSSH
+        // uses a null input for the remote command even if no prompt was issued.
+        if let Some(password) = ssh.password {
+            let mut pipe = tunnel.0.stdin.take().ok_or(SSH_FAILED)?;
+            pipe.write_all(password.as_bytes())
+                .map_err(|_| SSH_FAILED)?;
+        }
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             tunnel.check()?;
@@ -264,11 +342,13 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
         for option in [
             "BatchMode=yes",
+            "PreferredAuthentications=publickey",
             "StrictHostKeyChecking=yes",
             "ExitOnForwardFailure=yes",
         ] {
             assert!(args.contains(&option));
         }
+        assert!(!command.get_envs().any(|(key, _)| key == "SSH_ASKPASS"));
         assert!(!args.contains(&"-N"));
         assert!(args.ends_with(&[
             "-p",
@@ -287,6 +367,83 @@ mod tests {
             ssh.host = host.into();
             assert!(ssh.command(ports).is_err());
         }
+    }
+
+    #[test]
+    fn password_login_keeps_credentials_out_of_arguments_and_environment() {
+        let sample = "  한글 $'\\\"  ";
+        let ssh: Ssh = serde_json::from_value(json!({
+            "host":"orin.local","user":"operator","port":22,"password":sample
+        }))
+        .unwrap();
+        let cmd = ssh.command([(18555, 8555), (18554, 8554)]).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        for option in [
+            "-nT",
+            "BatchMode=no",
+            "PreferredAuthentications=password",
+            "PubkeyAuthentication=no",
+            "NumberOfPasswordPrompts=1",
+            "StrictHostKeyChecking=yes",
+            "ExitOnForwardFailure=yes",
+            "127.0.0.1:18555:127.0.0.1:8555",
+            "127.0.0.1:18554:127.0.0.1:8554",
+            "stream-tunnel",
+        ] {
+            assert!(args.contains(&option), "missing {option}");
+        }
+        assert!(!args.contains(&"-i"));
+        assert!(!args.iter().any(|arg| arg.contains(sample.trim())));
+        let vars: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            vars[std::ffi::OsStr::new("SSH_ASKPASS")],
+            Some(env::current_exe().unwrap().as_os_str())
+        );
+        assert_eq!(
+            vars[std::ffi::OsStr::new("SSH_ASKPASS_REQUIRE")],
+            Some(std::ffi::OsStr::new("force"))
+        );
+        assert!(
+            !vars
+                .values()
+                .flatten()
+                .any(|v| v.to_string_lossy().contains(sample.trim()))
+        );
+    }
+
+    #[test]
+    fn askpass_only_answers_the_login_prompt_once_without_trimming() {
+        let sample = " 한글 $'\\\" ".as_bytes();
+        let mut input = sample;
+        let mut output = Vec::new();
+        for prompt in ["confirm", "Enter operator@orin's new password: "] {
+            assert!(answer_password(prompt, &mut input, &mut output).is_err());
+        }
+        assert!(output.is_empty());
+        let prompt = "operator@orin's password: ";
+        answer_password(prompt, &mut input, &mut output).unwrap();
+        assert!(answer_password(prompt, &mut input, &mut output).is_err());
+        assert_eq!(output, sample);
+    }
+
+    #[test]
+    fn ssh_rejects_ambiguous_or_truncated_passwords_before_launch() {
+        let mut ssh: Ssh = serde_json::from_value(json!({
+            "host":"orin.local","user":"operator","port":22
+        }))
+        .unwrap();
+        let ports = [(18555, 8555), (18554, 8554)];
+        for value in ["", "a\nb", "a\rb", "a\0b", &"가".repeat(342)] {
+            ssh.password = Some(value.into());
+            assert!(ssh.command(ports).is_err());
+        }
+        ssh.password = Some("가".repeat(341));
+        assert!(ssh.command(ports).is_ok());
+        ssh.identity = env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert!(ssh.command(ports).is_err());
+        ssh.password = None;
+        let cmd = ssh.command(ports).unwrap();
+        assert!(cmd.get_args().any(|arg| arg == "-i"));
     }
 
     fn direct() -> (Connection, TcpStream) {

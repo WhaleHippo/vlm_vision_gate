@@ -44,7 +44,13 @@ function resultHost() {
 }
 function inputs() {
   const ssh = sshMode();
+  const password = $("ssh-password");
+  const usePassword = ssh && $("ssh-auth").value === "password";
   $("ssh-fields").hidden = $("ssh-fields").disabled = !ssh;
+  $("identity").parentElement.hidden = $("identity").disabled = usePassword;
+  password.parentElement.hidden = password.disabled = !usePassword;
+  password.required = usePassword;
+  if (!usePassword) password.value = "";
   $("direct-host").hidden = ssh;
   $("result-fields").hidden = $("result-fields").disabled = !$("with-results").checked;
   $("result-host").placeholder = resultHost() || "SSH 호스트 주소";
@@ -80,6 +86,27 @@ async function disconnect(error) {
   render();
 }
 
+function connectionConfig() {
+  const config = {
+    control_port: $("control-port").valueAsNumber,
+    rtsp_port: $("rtsp-port").valueAsNumber,
+    ssh: null
+  };
+  if (sshMode()) {
+    config.ssh = {
+      host: $("ssh-host").value.trim(), user: $("ssh-user").value.trim(),
+      port: $("ssh-port").valueAsNumber
+    };
+    if ($("ssh-auth").value === "password") {
+      config.ssh.password = $("ssh-password").value;
+      $("ssh-password").value = "";
+    } else {
+      config.ssh.identity = $("identity").value.trim();
+    }
+  }
+  return config;
+}
+
 async function receive() {
   await startResults($("result-host").value.trim() || resultHost(), $("result-port").valueAsNumber);
 }
@@ -88,20 +115,12 @@ $("connect-form").onsubmit = async event => {
   event.preventDefault();
   if (busy) return;
   if (connected) return disconnect();
-  const config = {
-    control_port: $("control-port").valueAsNumber,
-    rtsp_port: $("rtsp-port").valueAsNumber,
-    ssh: sshMode() ? {
-      host: $("ssh-host").value.trim(), user: $("ssh-user").value.trim(),
-      port: $("ssh-port").valueAsNumber, identity: $("identity").value.trim()
-    } : null
-  };
   busy = true;
   status("연결 중…", "pending");
   message("connect", "");
   render();
   try {
-    const info = await invoke("connect", { config });
+    const info = await invoke("connect", { config: connectionConfig() });
     connected = true;
     ++generation;
     setPort(info.rtsp_port);
